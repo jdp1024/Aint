@@ -14,6 +14,7 @@ cl /nologo /W3 /O2 /Ob2 /Oi /GF /GS- /Gy /GR- /GL /arch:AVX2 /volatileMetadata- 
   /Fo:build\ /Fe:aint.exe ^
   src\main.c src\codec.c src\archive.c src\garble.c src\thread.c src\fs.c ^
   /link /LTCG /nocoffgrpinfo /EMITVOLATILEMETADATA:NO /emittoolversioninfo:no ^
+  /merge:.rdata=.text ^
   /STUB:stub.bin /OPT:REF /OPT:ICF=32 /OPT:LBR /FIXED /DYNAMICBASE:NO
 if errorlevel 1 exit /b 1
 echo built aint.exe

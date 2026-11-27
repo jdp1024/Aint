@@ -1043,6 +1043,7 @@ static int run_chunk(int run)
     if (run >= 3) return run;                     /* sym1 */
     return 1;                                   /* sym0 */
 }
+
 static int run_sym(int chunk)
 {
     if (chunk == 1) return 0;
@@ -1340,12 +1341,15 @@ static int lz_parse_ex(const uint8_t *__restrict in, size_t n, size_t emit_from,
                                           * speculation be consumed) */
 
     /* update-speed / search-effort levels (see -u1..-u3) */
-    if (speed <= 1 || speed == 9) { /* slow, higher compression */
+    if (speed == 9) {  /* slow, higher compression */
         maxchain = 4096;
         lazychain = 256;
+    } else if (speed <= 1) {   /* 1: slow */
+        maxchain = 2048;
+        lazychain = 64;
     } else if (speed == 2) {   /* 2: normal */
-        maxchain = 128;
-        lazychain = 16;
+        maxchain = 64;
+        lazychain = 8;
     } else {                   /* 3: fast, lower compression */
         maxchain = 12;
         lazychain = 0;         /* no lazy evaluation */
@@ -1828,13 +1832,20 @@ static int emit_block(BitWriter *w, const uint8_t *in, size_t n,
     BitWriter best_writer = *w;
     uint64_t best_bits = UINT64_MAX;
     int pass, rc = 0;
+    int npass;
     if (w->err)
         return -5;
     if (speed == 3)
         return emit_block_body(w, toks, ntok, freqA, freqB, final, 0);
     ain_buf_init(&best);
     ain_buf_init(&trial);
-    for (pass = 0; pass < (speed == 1 || speed == 9 ? 6 : 4); pass++) {
+    if (speed == 9)
+        npass = 6;
+    else if (speed == 2)
+        npass = 2;
+    else
+        npass = 4;
+    for (pass = 0; pass < npass; pass++) {
         uint64_t fa[AIN_SYMS_A], fb[AIN_SYMS_B], bits;
         BitWriter candidate = *w;
         if (pass == 2) {
@@ -2029,7 +2040,7 @@ AinEncS *ain_enc_open_mt(AinBuf *out, int speed, size_t chunk, unsigned threads)
         if (threads > 256) threads = 256;
         /* Speed 1 also keeps shortest-path costs and predecessor tokens. */
         budget = ((size_t)256 << 20) /
-            ((speed == 1 || speed == 9 ? 32 : 16) * (chunk + AIN_WINDOW));
+            ((speed == 9 ? 32 : 16) * (chunk + AIN_WINDOW));
         if (threads > budget) threads = (unsigned)budget;
         if (!threads) threads = 1;
     }

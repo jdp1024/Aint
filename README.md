@@ -256,13 +256,11 @@ Linux / macOS, x86-64 or ARM64 (GCC or Clang, with make):
 ```
 make -f Makefile.gcc                 # produces aint
 make -f Makefile.gcc CC=clang        # explicit Clang selection
-make -f Makefile.gcc test-threads test-fs test-simd test-decode test-checksum
 ```
 
 The makefile queries the compiler target: x86-64 adds `-mavx2`, while
 ARM64 uses baseline NEON without x86 compiler flags. A cross-compiler
-can be selected with `CC`; test binaries must run on their target host.
-The MSVC batch build remains x86-64.
+can be selected with `CC`. The MSVC batch build remains x86-64.
 
 ## Usage
 

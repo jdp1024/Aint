@@ -26,7 +26,7 @@ if "%ARCH%"=="x86" set DEF=ain_wcx_x86.def
 if not exist "%OUT%" mkdir "%OUT%"
 rc /nologo /fo "%OUT%\ain_wcx.res" ain_wcx.rc
 if errorlevel 1 exit /b 1
-cl /nologo /W3 /O2 /arch:AVX2 /Ob2 /Oi /GF /GS- /Gy /GR- /GL /arch:AVX2 /volatileMetadata- /MT /LD /D_WIN32_WINNT=0x0601 /DWIN32_LEAN_AND_MEAN ^
+cl /nologo /W3 /O2 /arch:AVX2 /Ob2 /Oi /GF /GS- /Gy /GR- /GL /volatileMetadata- /MD /LD /D_WIN32_WINNT=0x0601 /DWIN32_LEAN_AND_MEAN ^
   /Fo"%OUT%\\" /Fe"%OUT%\ain.%EXT%" ^
   plugin.c settings.c ..\src\archive.c ..\src\codec.c ..\src\garble.c ..\src\thread.c ..\src\fs.c ^
   /link /LTCG /nocoffgrpinfo /EMITVOLATILEMETADATA:NO /emittoolversioninfo:no /OPT:REF /OPT:ICF=32 /OPT:LBR /DEF:%DEF% /IMPLIB:"%OUT%\ain.lib" "%OUT%\ain_wcx.res" user32.lib
