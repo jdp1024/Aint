@@ -12,6 +12,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <limits.h>
+#include <ctype.h>
 
 #define PATH_CAP 1024
 typedef struct {
@@ -539,10 +540,74 @@ rollback:
     return E_EWRITE;
 }
 
+static unsigned member_hash(const char *name)
+{
+    unsigned hash = 2166136261u;
+    for (; *name; ++name) {
+        int c = tolower((unsigned char)*name);
+        if (c == '/')
+            c = '\\';
+        hash = (hash ^ (unsigned)c) * 16777619u;
+    }
+    return hash;
+}
+
+/* Slots hold entry indices plus one; the first matching entry wins. */
+static int *member_slot(int *slots, size_t capacity, const AinEnt *entries,
+                        const char *name)
+{
+    size_t pos = member_hash(name) & (capacity - 1);
+    while (slots[pos]) {
+        char existing[PATH_CAP];
+        if (!member_name(existing, entries[slots[pos] - 1].name))
+            return NULL;
+        if (ain_fs_same_member(existing, name))
+            break;
+        pos = (pos + 1) & (capacity - 1);
+    }
+    return &slots[pos];
+}
+
+typedef struct {
+    AinEnt entry;
+    const char *ext;
+    int index;
+} EntryOrder;
+
+static int compare_entry_extension(const void *left, const void *right)
+{
+    const EntryOrder *a = (const EntryOrder *)left, *b = (const EntryOrder *)right;
+    int cmp = ain_stricmp(a->ext, b->ext);
+    return cmp ? cmp : (a->index < b->index ? -1 : a->index > b->index);
+}
+
+static int group_new_entries(AinEnt *entries, int count)
+{
+    EntryOrder *order;
+    int i;
+    if (count < 2)
+        return 0;
+    order = (EntryOrder *)malloc((size_t)count * sizeof *order);
+    if (!order)
+        return E_NO_MEMORY;
+    for (i = 0; i < count; ++i) {
+        order[i].entry = entries[i];
+        order[i].ext = ain_fs_extension(entries[i].name);
+        order[i].index = i;
+    }
+    qsort(order, (size_t)count, sizeof *order, compare_entry_extension);
+    for (i = 0; i < count; ++i)
+        entries[i] = order[i].entry;
+    free(order);
+    return 0;
+}
+
 static int rewrite(char *archive, char *subpath, char *source, char *list, int flags, int deleting)
 {
     AinArchive original;
     AinEnt *entries = NULL;
+    int *slots = NULL, entry_capacity = 0;
+    size_t slot_capacity = 0;
     WriteJob job;
     char full[PATH_CAP], parent[PATH_CAP], staging[PATH_CAP] = "", backup[PATH_CAP];
     char disk[PATH_CAP], member[PATH_CAP], combined[PATH_CAP], *slash, *item;
@@ -591,9 +656,31 @@ static int rewrite(char *archive, char *subpath, char *source, char *list, int f
         result = E_BAD_DATA;
         goto done;
     }
+    if (!deleting) {
+        int max_entries = count;
+        for (item = list; *item && max_entries < 65535; item += strlen(item) + 1)
+            ++max_entries;
+        slot_capacity = 8;
+        while (slot_capacity < (size_t)max_entries * 2)
+            slot_capacity *= 2;
+        slots = (int *)calloc(slot_capacity, sizeof *slots);
+        if (!slots) { result = E_NO_MEMORY; goto done; }
+        entry_capacity = count;
+        for (i = 0; i < count; ++i) {
+            int *slot;
+            if (!member_name(member, entries[i].name) ||
+                !(slot = member_slot(slots, slot_capacity, entries, member))) {
+                result = E_BAD_DATA;
+                goto done;
+            }
+            if (!*slot)
+                *slot = i + 1;
+        }
+    }
     for (item = list; *item; item += strlen(item) + 1) {
         AinEnt added;
         char *new_name;
+        int *slot;
         size_t len = strlen(item);
         if (!notify(pack_progress, item, 0)) { result = E_EABORTED; goto done; }
         if (deleting) {
@@ -630,32 +717,37 @@ static int rewrite(char *archive, char *subpath, char *source, char *list, int f
         }
         free(added.name);
         added.name = new_name;
-        for (i = 0; i < count; ++i) {
-            char existing[PATH_CAP];
-            if (!member_name(existing, entries[i].name)) {
-                free(added.name); free(added.data);
-                result = E_BAD_DATA;
-                goto done;
-            }
-            if (ain_fs_same_member(existing, member))
-                break;
+        slot = member_slot(slots, slot_capacity, entries, member);
+        if (!slot) {
+            free(added.name); free(added.data);
+            result = E_BAD_DATA;
+            goto done;
         }
-        if (i == count) {
-            AinEnt *grown;
+        if (!*slot) {
             if (count == 65535) {
                 free(added.name); free(added.data);
                 result = E_NOT_SUPPORTED;
                 goto done;
             }
-            grown = (AinEnt *)realloc(entries, (size_t)(count + 1) * sizeof *entries);
-            if (!grown) {
-                free(added.name); free(added.data);
-                result = E_NO_MEMORY;
-                goto done;
+            if (count == entry_capacity) {
+                AinEnt *grown;
+                int next = entry_capacity ? entry_capacity * 2 : 16;
+                if (next > 65535)
+                    next = 65535;
+                grown = (AinEnt *)realloc(entries, (size_t)next * sizeof *entries);
+                if (!grown) {
+                    free(added.name); free(added.data);
+                    result = E_NO_MEMORY;
+                    goto done;
+                }
+                entries = grown;
+                entry_capacity = next;
             }
-            entries = grown;
+            i = count;
             ++count;
+            *slot = i + 1;
         } else {
+            i = *slot - 1;
             free(entries[i].name);
             free(entries[i].data);
         }
@@ -668,6 +760,11 @@ static int rewrite(char *archive, char *subpath, char *source, char *list, int f
                 pos += chunk;
             }
         }
+    }
+    if (!old_count && !deleting) {
+        result = group_new_entries(entries, count);
+        if (result)
+            goto done;
     }
     strcpy(parent, full);
     slash = strrchr(parent, '\\');
@@ -721,6 +818,7 @@ static int rewrite(char *archive, char *subpath, char *source, char *list, int f
     if (!new_count) { result = E_EWRITE; goto done; }
     result = commit_archive(full, job.path, backup, old_count, new_count, &keep);
 done:
+    free(slots);
     ain_free_entries(entries, count);
     SecureZeroMemory(job.password, sizeof job.password);
     if (*staging && !keep && !remove_staging(staging)) {

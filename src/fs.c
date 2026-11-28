@@ -79,6 +79,19 @@ const char *ain_fs_basename(const char *path)
     return base;
 }
 
+const char *ain_fs_extension(const char *name)
+{
+    const char *p = name + strlen(name);
+    while (p > name) {
+        --p;
+        if (*p == '.')
+            return p + 1;
+        if (*p == '\\' || *p == '/' || *p == ':')
+            break;
+    }
+    return "";
+}
+
 int ain_fs_same_member(const char *a, const char *b)
 {
     for (;;) {

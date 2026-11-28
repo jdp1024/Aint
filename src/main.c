@@ -269,19 +269,6 @@ static int expand_spec(const char *spec, const char *base, int recurse,
  *   - explicit file lists are re-grouped too; recursion groups globally
  *     across directories;
  *   - u and y do NOT re-order existing members (new files are appended).  */
-static const char *ext_key(const char *name)
-{
-    const char *b = name + strlen(name);
-    while (b > name) {
-        b--;
-        if (*b == '.')
-            return b + 1;
-        if (*b == '\\' || *b == '/' || *b == ':')
-            break;                        /* base name has no dot */
-    }
-    return "";
-}
-
 typedef struct { char *name; const char *ext; size_t idx; } SortName;
 
 static int cmp_ext_group(const void *pa, const void *pb)
@@ -301,7 +288,7 @@ static void group_by_ext(Strs *files)
         return;                           /* non-fatal: keep scan order */
     for (i = 0; i < files->n; i++) {
         it[i].name = files->v[i];
-        it[i].ext  = ext_key(files->v[i]);
+        it[i].ext  = ain_fs_extension(files->v[i]);
         it[i].idx  = (size_t)i;
     }
     qsort(it, (size_t)files->n, sizeof *it, cmp_ext_group);

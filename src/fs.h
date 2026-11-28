@@ -58,6 +58,7 @@ void ain_fs_native_path(char *path);
 /* Resolve an existing path; caller frees the result. NULL reports an error. */
 char *ain_fs_fullpath(const char *path);
 const char *ain_fs_basename(const char *path);
+const char *ain_fs_extension(const char *path);
 int ain_fs_same_member(const char *a, const char *b);
 void ain_fs_init(void);
 /* Monotonic wall-clock seconds, or -1 with a diagnostic on failure. */
