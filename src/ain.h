@@ -103,9 +103,10 @@ int ain_encode_stream(const uint8_t *in, size_t inlen, AinBuf *out, int speed);
 typedef struct AinEncS AinEncS;
 AinEncS *ain_enc_open(AinBuf *out, int speed, size_t chunk);
 /* Parallel streaming encoder. threads: 1 = serial, 2..256 = explicit pool,
- * 0 = automatic (up to 256, with a 256 MiB estimated worker-memory budget).
+ * 0 = automatic (up to 256, with a 256 MiB estimated worker-scratch budget).
  * The legacy open above remains serial. Pools start at the first full block.
- * Memory scales with threads * chunk; output is byte-identical to serial.
+ * The bounded queue also buffers inputs and completed blocks; output is
+ * byte-identical to serial.
  * feed may defer output until later calls; finish drains all outstanding jobs.
  * Only the calling thread may access out; free joins any outstanding workers.
  * Calls on a single encoder must not overlap. Failures are returned, not

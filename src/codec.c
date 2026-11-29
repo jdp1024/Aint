@@ -1944,10 +1944,8 @@ int ain_encode_stream(const uint8_t *in, size_t inlen, AinBuf *out, int speed)
  * ain_enc_feed() calls (bits in flight stay inside the writer). */
 
 typedef struct {
-    AinWorker *worker;
+    AinTask task;
     uint8_t *input;
-    Tok *toks;
-    int *prev;
     size_t n, history;
     int speed, final, rc;
     AinBuf output;
@@ -1956,6 +1954,13 @@ typedef struct {
     size_t sequence;
 #endif
 } EncJob;
+
+typedef struct {
+    AinWorker *worker;
+    AinWorkQueue *queue;
+    Tok *toks;
+    int *prev;
+} EncWorker;
 
 typedef struct {
     size_t bytes;
@@ -1983,6 +1988,9 @@ struct AinEncS {
     int         blocks;     /* blocks flushed so far                    */
     unsigned    threads, started;
     EncJob     *jobs;
+    EncWorker  *workers;
+    AinWorkQueue *queue;
+    size_t      job_count;
     size_t      submitted, collected;
     int         failed, finished;
     EncCheckpoint *checkpoints;
@@ -2065,16 +2073,23 @@ AinEncS *ain_enc_open_mt(AinBuf *out, int speed, size_t chunk, unsigned threads)
 
 void ain_enc_free(AinEncS *e)
 {
-    unsigned i;
+    size_t i;
     if (!e)
         return;
-    if (e->jobs) {
+    ain_queue_stop(e->queue);
+    if (e->workers) {
         for (i = 0; i < e->threads; i++) {
+            ain_worker_free(e->workers[i].worker);
+            free(e->workers[i].toks);
+            free(e->workers[i].prev);
+        }
+        free(e->workers);
+    }
+    ain_queue_free(e->queue);
+    if (e->jobs) {
+        for (i = 0; i < e->job_count; i++) {
             EncJob *job = &e->jobs[i];
-            ain_worker_free(job->worker);
             free(job->input);
-            free(job->toks);
-            free(job->prev);
             ain_buf_free(&job->output);
         }
         free(e->jobs);
@@ -2089,51 +2104,64 @@ void ain_enc_free(AinEncS *e)
 
 static void enc_worker(void *arg)
 {
-    EncJob *job = (EncJob *)arg;
-    uint64_t freqA[AIN_SYMS_A] = {0}, freqB[AIN_SYMS_B] = {0};
-    size_t ntok = 0;
-    job->output.len = 0;
-    bw_init(&job->writer, &job->output);
-    job->rc = 0;
+    EncWorker *worker = (EncWorker *)arg;
+    AinTask *task;
+    while ((task = ain_queue_take(worker->queue)) != NULL) {
+        EncJob *job = (EncJob *)task->arg;
+        uint64_t freqA[AIN_SYMS_A] = {0}, freqB[AIN_SYMS_B] = {0};
+        size_t ntok = 0;
+        job->output.len = 0;
+        bw_init(&job->writer, &job->output);
+        job->rc = 0;
 #ifdef AIN_TEST_MT
-    job->rc = ain_test_worker_begin(job->sequence);
+        job->rc = ain_test_worker_begin(job->sequence);
 #endif
-    if (!job->rc && job->n > job->history)
-        job->rc = lz_parse_ex(job->input, job->n, job->history,
-                              job->toks, job->prev, freqA, freqB,
-                              job->speed, &ntok);
-    if (!job->rc)
-        job->rc = emit_block(&job->writer, job->input, job->n, job->history,
-                             job->toks, ntok, freqA, freqB, job->final,
-                             job->speed);
+        if (!job->rc && job->n > job->history)
+            job->rc = lz_parse_ex(job->input, job->n, job->history,
+                                  worker->toks, worker->prev, freqA, freqB,
+                                  job->speed, &ntok);
+        if (!job->rc)
+            job->rc = emit_block(&job->writer, job->input, job->n, job->history,
+                                 worker->toks, ntok, freqA, freqB, job->final,
+                                 job->speed);
 #ifdef AIN_TEST_MT
-    ain_test_worker_end(job->sequence);
+        ain_test_worker_end(job->sequence);
 #endif
+        ain_queue_complete(worker->queue, task);
+    }
 }
 
 static int enc_start_workers(AinEncS *e)
 {
     unsigned i;
+    size_t extra;
 #ifdef AIN_TEST_MT
     if (ain_test_pool_failure(0))
         return -1;
 #endif
-    e->jobs = (EncJob *)calloc(e->threads, sizeof *e->jobs);
-    if (!e->jobs)
+    /* Bound queued input independently of the per-worker parser scratch. */
+    extra = ((size_t)64 << 20) / e->cap;
+    if (extra > 3 * (size_t)e->threads)
+        extra = 3 * (size_t)e->threads;
+    e->job_count = e->threads + extra;
+    e->queue = ain_queue_create();
+    e->jobs = (EncJob *)calloc(e->job_count, sizeof *e->jobs);
+    e->workers = (EncWorker *)calloc(e->threads, sizeof *e->workers);
+    if (!e->queue || !e->jobs || !e->workers)
         return -1;
     for (i = 0; i < e->threads; i++) {
-        EncJob *job = &e->jobs[i];
+        EncWorker *worker = &e->workers[i];
 #ifdef AIN_TEST_MT
         if (ain_test_pool_failure(e->started))
             return -1;
 #endif
-        job->input = (uint8_t *)malloc(e->cap);
-        job->toks = (Tok *)malloc((e->cap - AIN_WINDOW) * sizeof(Tok));
-        job->prev = (int *)malloc(AIN_WINDOW * sizeof(int));
-        if (!job->input || !job->toks || !job->prev)
+        worker->queue = e->queue;
+        worker->toks = (Tok *)malloc((e->cap - AIN_WINDOW) * sizeof(Tok));
+        worker->prev = (int *)malloc(AIN_WINDOW * sizeof(int));
+        if (!worker->toks || !worker->prev)
             return -1;
-        job->worker = ain_worker_create(enc_worker, job);
-        if (!job->worker)
+        worker->worker = ain_worker_create(enc_worker, worker);
+        if (!worker->worker || ain_worker_submit(worker->worker))
             return -1;
         e->started++;
     }
@@ -2150,12 +2178,20 @@ static int enc_start_workers(AinEncS *e)
 static int enc_collect(AinEncS *e, int wait)
 {
     while (e->collected < e->submitted) {
-        EncJob *job = &e->jobs[e->collected % e->threads];
-        int result = ain_worker_wait(job->worker, wait);
+        EncJob *job = &e->jobs[e->collected % e->job_count];
+        int result = ain_queue_wait(e->queue, &job->task, wait);
         size_t pos = 0;
-        if (!result)
-            return 0;
-        if (result < 0 || job->rc || job->writer.err)
+        if (!result) {
+            unsigned i;
+            if (!wait)
+                return 0;
+            /* A callback that exits its thread cannot signal task completion. */
+            for (i = 0; i < e->started; i++)
+                if (ain_worker_wait(e->workers[i].worker, 0))
+                    return -1;
+            continue;
+        }
+        if (job->rc || job->writer.err)
             return -1;
 #ifdef AIN_TEST_MT
         if (ain_test_output_failure()) {
@@ -2194,9 +2230,14 @@ static int enc_flush_block(AinEncS *e, int final)
         EncJob *job;
         if (!e->jobs && enc_start_workers(e))
             return -1;
-        if (e->submitted - e->collected == e->threads && enc_collect(e, 1))
+        if (e->submitted - e->collected == e->job_count && enc_collect(e, 1))
             return -1;
-        job = &e->jobs[e->submitted % e->threads];
+        job = &e->jobs[e->submitted % e->job_count];
+        if (!job->input) {
+            job->input = (uint8_t *)malloc(e->cap);
+            if (!job->input)
+                return -1;
+        }
         memcpy(job->input, e->buf, n);
         job->n = n;
         job->history = e->H;
@@ -2205,7 +2246,8 @@ static int enc_flush_block(AinEncS *e, int final)
 #ifdef AIN_TEST_MT
         job->sequence = e->submitted;
 #endif
-        if (ain_worker_submit(job->worker))
+        job->task.arg = job;
+        if (ain_queue_submit(e->queue, &job->task))
             return -1;
         e->submitted++;
     } else {

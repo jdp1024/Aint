@@ -25,4 +25,21 @@ int ain_worker_wait(AinWorker *worker, int wait);
  * The callback and its argument must remain valid until this returns. */
 void ain_worker_free(AinWorker *worker);
 
+typedef struct AinWorkQueue AinWorkQueue;
+typedef struct AinTask {
+    struct AinTask *next;
+    void *arg;
+    int done;
+} AinTask;
+
+/* A single coordinator submits and collects tasks; workers take them FIFO. */
+AinWorkQueue *ain_queue_create(void);
+int ain_queue_submit(AinWorkQueue *queue, AinTask *task);
+AinTask *ain_queue_take(AinWorkQueue *queue);
+void ain_queue_complete(AinWorkQueue *queue, AinTask *task);
+/* Blocking waits return 0 on timeout so the coordinator can check workers. */
+int ain_queue_wait(AinWorkQueue *queue, AinTask *task, int wait);
+void ain_queue_stop(AinWorkQueue *queue);
+void ain_queue_free(AinWorkQueue *queue);
+
 #endif
