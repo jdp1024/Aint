@@ -478,14 +478,15 @@ static void lz_copy(uint8_t *dst, size_t dist, int len)
         uint8_t indices[32];
         __m256i mask;
         __m256i seed, pattern;
-        int i;
+        /* the pattern is only in phase at multiples of the period */
+        int i, step = 32 - 32 % (int)dist;
         for (i = 0; i < 32; i++)
             indices[i] = (uint8_t)(16 - dist + i % dist);
         mask = _mm256_loadu_si256((const __m256i *)indices);
         seed = _mm256_broadcastsi128_si256(
             _mm_loadu_si128((const __m128i *)(dst - 16)));
         pattern = _mm256_shuffle_epi8(seed, mask);
-        for (i = 0; i < len; i += 32)
+        for (i = 0; i < len; i += step)
             _mm256_storeu_si256((__m256i *)(dst + i), pattern);
         return;
     }
@@ -815,6 +816,45 @@ static void bw_flush(BitWriter *w)
                                   * rest was padding; leaves the same 0/0
                                   * end state as the original writer */
     w->cnt = 0;
+}
+
+/* Append whole bytes without padding the bits already in the writer. */
+static int bw_append_bytes(BitWriter *w, const uint8_t *input, size_t size)
+{
+    size_t bulk, pos;
+    int shift = w->cnt;
+    uint64_t bits = w->buf;
+    if (w->err)
+        return -1;
+    if (!size)
+        return 0;
+    if (!shift) {
+        bulk = size & ~(size_t)3;
+        if (bulk && ain_buf_put(w->out, input, bulk)) {
+            w->err = 1;
+            return -1;
+        }
+        for (pos = bulk; pos < size; pos++)
+            bw_write(w, 8, input[pos]);
+        return w->err ? -1 : 0;
+    }
+    bulk = size & ~(size_t)7;
+    if (ain_buf_reserve(w->out, bulk)) {
+        w->err = 1;
+        return -1;
+    }
+    for (pos = 0; pos < bulk; pos += 8) {
+        uint64_t value, merged;
+        memcpy(&value, input + pos, sizeof value);
+        merged = bits | (value << shift);
+        memcpy(w->out->p + w->out->len + pos, &merged, sizeof merged);
+        bits = value >> (64 - shift);
+    }
+    w->out->len += bulk;
+    w->buf = bits;
+    while (pos < size)
+        bw_write(w, 8, input[pos++]);
+    return w->err ? -1 : 0;
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -1259,7 +1299,7 @@ static __inline int ctz64_nonzero(uint64_t v)
 
 /* Length of the common prefix of a and b, capped at maxl - exactly the
  * value the original byte loop produced, using bounded SIMD/word loads. */
-static int match_len(const uint8_t *a, const uint8_t *b, int maxl)
+static AIN_FORCEINLINE int match_len(const uint8_t *a, const uint8_t *b, int maxl)
 {
     int l = 0;
     if (maxl >= 8) {                     /* reject hash strays before SIMD */
@@ -1322,6 +1362,253 @@ static __inline int candidate_matches(const uint8_t *a, int bestlen,
     return word == refword;
 }
 
+/* -m8: LZ4-style greedy parse - one hash probe per position, accelerated
+ * skipping over misses, back-extension of hits, and an immediate probe
+ * after each match.  Output is a sequence list: seq[2k] = literal run
+ * length, seq[2k+1] = match token (0 for the trailing run).  Matches are
+ * >= 4 bytes, so N new bytes need at most 2 * (N / 4 + 1) entries; the
+ * literals follow contiguously (fast_literals), needing N + 16 bytes.
+ * Callers provide N + 16 uint32_t entries (3N + 24 bytes used); table needs
+ * 1 << FAST_HASH_BITS entries. */
+#ifndef FAST_HASH_BITS
+#define FAST_HASH_BITS 12
+#endif
+
+static AIN_FORCEINLINE uint32_t fast_load32(const uint8_t *p)
+{
+    uint32_t v;
+    memcpy(&v, p, sizeof v);
+    return v;
+}
+
+#ifndef FAST_MAXDIST
+#define FAST_MAXDIST AIN_MAXDIST
+#endif
+
+#ifndef FAST_ACCEL
+#define FAST_ACCEL 1u
+#endif
+
+#ifndef FAST_SKIP
+#define FAST_SKIP 6
+#endif
+
+#ifndef FAST_HASH_BYTES
+#define FAST_HASH_BYTES 5
+#endif
+
+/* hashes the low FAST_HASH_BYTES bytes at p; needs 8 readable bytes */
+static AIN_FORCEINLINE uint32_t fast_hash_at(const uint8_t *p)
+{
+#if FAST_HASH_BYTES == 4
+    return (fast_load32(p) * 2654435761u) >> (32 - FAST_HASH_BITS);
+#else
+    uint64_t v;
+    memcpy(&v, p, sizeof v);
+    return (uint32_t)(((v << (64 - 8 * FAST_HASH_BYTES)) * 889523592379ull) >>
+                      (64 - FAST_HASH_BITS));
+#endif
+}
+
+static AIN_FORCEINLINE int fast_dist_class(uint32_t d)
+{
+#if defined(__AVX2__)
+    return 32 - (int)_lzcnt_u32(d - 1);
+#else
+    return dist_class((int)d);
+#endif
+}
+
+/* length of a match whose first 4 bytes are known equal; needs
+ * AIN_MAXMATCH + 8 readable bytes at both pointers */
+/* v must be nonzero */
+static AIN_FORCEINLINE int fast_clz64(uint64_t v)
+{
+#if defined(_MSC_VER) && defined(_M_IX86)
+    unsigned long idx;
+    if (v >> 32) {
+        _BitScanReverse(&idx, (uint32_t)(v >> 32));
+        return 31 - (int)idx;
+    }
+    _BitScanReverse(&idx, (uint32_t)v);
+    return 63 - (int)idx;
+#elif defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
+    return (int)_lzcnt_u64(v);
+#elif defined(_MSC_VER)
+    unsigned long idx;
+    _BitScanReverse64(&idx, v);
+    return 63 - (int)idx;
+#else
+    return __builtin_clzll(v);
+#endif
+}
+
+static AIN_FORCEINLINE int fast_match_len(const uint8_t *a, const uint8_t *b)
+{
+    int l = 20;
+    {
+        uint64_t x0, y0, x1, y1;
+        memcpy(&x0, a + 4, 8);
+        memcpy(&y0, b + 4, 8);
+        memcpy(&x1, a + 12, 8);
+        memcpy(&y1, b + 12, 8);
+        x0 ^= y0;
+        x1 ^= y1;
+        if (x0 | x1)
+            return x0 ? 4 + (ctz64_nonzero(x0) >> 3) :
+                        12 + (ctz64_nonzero(x1) >> 3);
+    }
+    do {
+        uint64_t x, y;
+        memcpy(&x, a + l, 8);
+        memcpy(&y, b + l, 8);
+        if (x != y) {
+            l += ctz64_nonzero(x ^ y) >> 3;
+            return l < AIN_MAXMATCH ? l : AIN_MAXMATCH;
+        }
+        l += 8;
+    } while (l < AIN_MAXMATCH);
+    return AIN_MAXMATCH;
+}
+
+static AIN_FORCEINLINE uint8_t *fast_literals(const uint32_t *seq, size_t n,
+                                              size_t emit_from)
+{
+    return (uint8_t *)(seq + 2 * ((n - emit_from) / 4 + 1));
+}
+
+static int lz_parse_fast(const uint8_t *__restrict in, size_t n,
+                         size_t emit_from, uint32_t *__restrict seq,
+                         uint16_t *__restrict table,
+                         uint64_t *__restrict freqA, uint64_t *__restrict freqB,
+                         size_t *__restrict out_nseq)
+{
+    uint32_t hist[4][256], classes[16], lengths[AIN_SYMS_B];
+    uint16_t init = (uint16_t)(emit_from - 0x8000u);
+    uint8_t *lits = fast_literals(seq, n, emit_from), *lp = lits;
+    size_t ip, anchor = emit_from, nseq = 0, nlit, j;
+    int c;
+    memset(hist, 0, sizeof hist);
+    memset(classes, 0, sizeof classes);
+    memset(lengths, 0, sizeof lengths);
+    /* The table keeps positions mod 65536; candidates are byte-verified,
+     * so aliasing only costs ratio.  `init` is out of range for the first
+     * 32 KB and maps to positions >= emit_from after that. */
+    for (j = 0; j < (size_t)1 << FAST_HASH_BITS; j++)
+        table[j] = init;
+    ip = emit_from > AIN_WINDOW ? emit_from - AIN_WINDOW : 0;
+    for (; ip < emit_from && n - ip >= 8; ip++)
+        table[fast_hash_at(in + ip)] = (uint16_t)ip;
+    if (n - emit_from >= 32) {
+        /* keeps 16-byte literal over-reads and 4-byte probes in bounds */
+        const size_t limit = n - 16;
+        ip = emit_from;
+        for (;;) {
+            size_t fwd = ip;
+            unsigned searches = FAST_ACCEL << FAST_SKIP, step = 1;
+            uint32_t next_hash = fast_hash_at(in + fwd), dist;
+            size_t cand;
+            do {
+                uint32_t h = next_hash;
+                ip = fwd;
+                fwd += step;
+                step = searches++ >> FAST_SKIP;
+                if (fwd > limit)
+                    goto tail;
+                dist = (uint16_t)((uint32_t)ip - table[h]);
+                next_hash = fast_hash_at(in + fwd);
+                table[h] = (uint16_t)ip;
+            } while (dist - 1u >= FAST_MAXDIST ||
+                     fast_load32(in + ip - dist) != fast_load32(in + ip));
+            cand = ip - dist;
+            if (cand >= 8 && ip - anchor >= 8) {
+                /* branchless extension by up to 8 bytes, then the slow way */
+                uint64_t x, y;
+                size_t back;
+                memcpy(&x, in + ip - 8, 8);
+                memcpy(&y, in + cand - 8, 8);
+                x ^= y;
+                back = x ? (size_t)(fast_clz64(x) >> 3) : 8;
+                ip -= back;
+                cand -= back;
+                if (back == 8)
+                    while (ip > anchor && cand > 0 && in[ip - 1] == in[cand - 1]) {
+                        ip--;
+                        cand--;
+                    }
+            } else {
+                while (ip > anchor && cand > 0 && in[ip - 1] == in[cand - 1]) {
+                    ip--;
+                    cand--;
+                }
+            }
+            {
+                size_t run = ip - anchor;
+                const uint8_t *src = in + anchor;
+                uint8_t *end = lp + run;
+                memcpy(lp, src, 16);
+                if (run > 16) {
+                    do {
+                        lp += 16;
+                        src += 16;
+                        memcpy(lp, src, 16);
+                    } while (lp + 16 < end);
+                }
+                lp = end;
+                seq[nseq++] = (uint32_t)run;
+            }
+            for (;;) {
+                uint32_t h;
+                int len = n - ip >= AIN_MAXMATCH + 8 ?
+                    fast_match_len(in + cand, in + ip) :
+                    match_len(in + cand, in + ip, n - ip < AIN_MAXMATCH ?
+                              (int)(n - ip) : AIN_MAXMATCH);
+                int k = fast_dist_class(dist);
+                seq[nseq++] = TOK_MATCH | ((uint32_t)k << TOK_CLASS_SHIFT) |
+                    ((uint32_t)(len - AIN_MINMATCH) << TOK_LEN_SHIFT) | dist;
+                classes[k]++;
+                lengths[len - AIN_MINMATCH]++;
+                ip += (size_t)len;
+                anchor = ip;
+                if (ip > limit)
+                    goto tail;
+                table[fast_hash_at(in + ip - 2)] = (uint16_t)(ip - 2);
+                h = fast_hash_at(in + ip);
+                dist = (uint16_t)((uint32_t)ip - table[h]);
+                table[h] = (uint16_t)ip;
+                if (dist - 1u >= FAST_MAXDIST ||
+                    fast_load32(in + ip - dist) != fast_load32(in + ip))
+                    break;
+                cand = ip - dist;
+                seq[nseq++] = 0;
+            }
+            ip++;
+        }
+    }
+tail:
+    memcpy(lp, in + anchor, n - anchor);
+    lp += n - anchor;
+    seq[nseq++] = (uint32_t)(n - anchor);
+    seq[nseq++] = 0;
+    nlit = (size_t)(lp - lits);
+    for (j = 0; j + 4 <= nlit; j += 4) {
+        hist[0][lits[j]]++;
+        hist[1][lits[j + 1]]++;
+        hist[2][lits[j + 2]]++;
+        hist[3][lits[j + 3]]++;
+    }
+    for (; j < nlit; j++)
+        hist[0][lits[j]]++;
+    for (c = 0; c < 256; c++)
+        freqA[c] += (uint64_t)hist[0][c] + hist[1][c] + hist[2][c] + hist[3][c];
+    for (c = 0; c < 16; c++)
+        freqA[256 + c] += classes[c];
+    for (c = 0; c < AIN_SYMS_B; c++)
+        freqB[c] += lengths[c];
+    *out_nseq = nseq;
+    return 0;
+}
+
 /* parse `in`, emitting tokens (and frequencies) only for positions >=
  * emit_from; earlier positions are still indexed into the match chains.
  * toks has room for n-emit_from entries; prev has min(n, AIN_WINDOW).
@@ -1341,6 +1628,9 @@ static int lz_parse_ex(const uint8_t *__restrict in, size_t n, size_t emit_from,
                                           * speculation be consumed) */
 
     /* update-speed / search-effort levels (see -u1..-u3) */
+    if (speed == 8)
+        return lz_parse_fast(in, n, emit_from, (uint32_t *)toks,
+                             (uint16_t *)prev, freqA, freqB, out_ntok);
     if (speed == 9) {  /* slow, higher compression */
         maxchain = 4096;
         lazychain = 256;
@@ -1510,10 +1800,10 @@ static int lz_parse(const uint8_t *in, size_t n, Tok **out_toks, size_t *out_nto
     Tok *toks;
     int *prev;
     size_t ntok = 0;
-    if (n > INT_MAX || n > SIZE_MAX / sizeof(Tok))
+    if (n > INT_MAX || n > SIZE_MAX / sizeof(Tok) - 16)
         return -1;
-    toks = (Tok *)malloc((n ? n : 1) * sizeof(Tok));
-    prev = (int *)malloc((n < AIN_WINDOW ? (n ? n : 1) : AIN_WINDOW) * sizeof(int));
+    toks = (Tok *)malloc((n + 16) * sizeof(Tok));
+    prev = (int *)malloc((n < AIN_WINDOW && speed != 8 ? (n ? n : 1) : AIN_WINDOW) * sizeof(int));
     if (!toks || !prev) { free(toks); free(prev); return -1; }
     if (lz_parse_ex(in, n, 0, toks, prev, freqA, freqB, speed, &ntok)) {
         free(toks); free(prev);
@@ -1531,15 +1821,15 @@ static int lz_parse(const uint8_t *in, size_t n, Tok **out_toks, size_t *out_nto
  * terminator (class-15 symbol + extra 0x3FFF + flag: 1 = end of stream,
  * 0 = reload both trees and continue).  freq arrays are modified in place
  * (degenerate-case padding). */
-static int emit_block_body(BitWriter *w, const Tok *__restrict toks,
-                           size_t ntok, uint64_t *__restrict freqA,
-                           uint64_t *__restrict freqB, int final, int huffman)
+static int emit_block_trees(BitWriter *w, uint64_t *__restrict freqA,
+                            uint64_t *__restrict freqB, int huffman,
+                            uint32_t *__restrict emitA,
+                            uint32_t *__restrict emitB)
 {
     int lensA[AIN_SYMS_A] = {0}, lensB[AIN_SYMS_B] = {0};
     uint32_t codeA[AIN_SYMS_A], codeB[AIN_SYMS_B];
-    uint32_t emitA[AIN_SYMS_A], emitB[AIN_SYMS_B];   /* (len << 16) | reversed code */
     size_t i;
-    int usedA, usedB, k;
+    int usedA, usedB;
 
     freqA[271]++;                        /* terminator (dist class 15) */
 
@@ -1579,6 +1869,20 @@ static int emit_block_body(BitWriter *w, const Tok *__restrict toks,
         emitA[i] = ((uint32_t)lensA[i] << 16) | bitrev(codeA[i], lensA[i]);
     for (i = 0; i < AIN_SYMS_B; i++)
         emitB[i] = ((uint32_t)lensB[i] << 16) | bitrev(codeB[i], lensB[i]);
+    return 0;
+}
+
+static int emit_block_body(BitWriter *w, const Tok *__restrict toks,
+                           size_t ntok, uint64_t *__restrict freqA,
+                           uint64_t *__restrict freqB, int final, int huffman)
+{
+    uint32_t emitA[AIN_SYMS_A], emitB[AIN_SYMS_B];   /* (len << 16) | reversed code */
+    size_t i;
+    int k, rc;
+
+    rc = emit_block_trees(w, freqA, freqB, huffman, emitA, emitB);
+    if (rc)
+        return rc;
     for (i = 0; i < ntok; i++) {
         uint32_t e;
         Tok tok = toks[i];
@@ -1588,13 +1892,26 @@ static int emit_block_body(BitWriter *w, const Tok *__restrict toks,
         } else {
             int len_sym = (int)((tok >> TOK_LEN_SHIFT) & 0xFFu);
             int d = (int)(tok & 0x7FFFu);
+            int nbits, extra_bits;
+            uint32_t bits, length_code;
             k = (int)((tok >> TOK_CLASS_SHIFT) & 0xFu);
             e = emitA[256 + k];
-            bw_write(w, (int)(e >> 16), e & 0xFFFFu);
-            if (k >= 2)
-                bw_write(w, k - 1, (uint32_t)(d - 1 - (1 << (k - 1))));
-            e = emitB[len_sym];
-            bw_write(w, (int)(e >> 16), e & 0xFFFFu);
+            nbits = (int)(e >> 16);
+            bits = e & 0xFFFFu;
+            extra_bits = k >= 2 ? k - 1 : 0;
+            if (extra_bits) {
+                uint32_t extra = (uint32_t)(d - 1 - (1 << (k - 1)));
+                bits |= extra << nbits;
+                nbits += extra_bits;
+            }
+            length_code = emitB[len_sym];
+            if (nbits + (int)(length_code >> 16) <= 32) {
+                bits |= (length_code & 0xFFFFu) << nbits;
+                bw_write(w, nbits + (int)(length_code >> 16), bits);
+            } else {
+                bw_write(w, nbits, bits);
+                bw_write(w, (int)(length_code >> 16), length_code & 0xFFFFu);
+            }
         }
     }
     /* terminator: class-15 symbol + 0x3FFF + flag */
@@ -1606,6 +1923,115 @@ static int emit_block_body(BitWriter *w, const Tok *__restrict toks,
     bw_write(w, 1, final ? 1 : 0);
     return 0;
 }
+
+/* distance class k >= 2 carries k - 1 extra bits: d - 1 - (1 << (k - 1)) */
+static const uint32_t fast_xbase[16] = {
+    0, 0, 3, 5, 9, 17, 33, 65, 129, 257, 513, 1025, 2049, 4097, 8193, 16385
+};
+static const uint32_t fast_xmask[16] = {
+    0, 0, 1, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 4095, 8191, 16383
+};
+static const uint8_t fast_xbits[16] = {
+    0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14
+};
+/* -m8 block writer for lz_parse_fast sequences: optimal Huffman trees and a
+ * branch-light writer that stores 8 bytes and keeps < 8 pending bits after
+ * each flush, so up to 56 bits may be added between flushes. */
+#define FAST_PUT(e) do { uint32_t fast_e_ = (e); \
+                         acc |= (uint64_t)(fast_e_ & 0xFFFFu) << cnt; \
+                         cnt += fast_e_ >> 16; } while (0)
+#define FAST_FLUSH() do { memcpy(op, &acc, 8); op += cnt >> 3; \
+                          acc >>= cnt & ~7u; cnt &= 7u; } while (0)
+
+static int emit_block_fast(BitWriter *w, const uint8_t *__restrict in,
+                           size_t n, size_t emit_from,
+                           const uint32_t *__restrict seq, size_t nseq,
+                           uint64_t *__restrict freqA,
+                           uint64_t *__restrict freqB, int final)
+{
+    uint32_t emitA[AIN_SYMS_A], emitB[AIN_SYMS_B];
+    const uint8_t *p = fast_literals(seq, n, emit_from);
+    AinBuf *o = w->out;
+    uint8_t *op;
+    uint64_t acc;
+    unsigned cnt;
+    size_t s;
+    int rc = emit_block_trees(w, freqA, freqB, 1, emitA, emitB);
+    (void)in;
+    if (rc)
+        return rc;
+    if (w->err)
+        return -5;
+    /* literals cost <= 15 bits per byte, matches (>= 4 bytes) <= 44 bits */
+    if (ain_buf_reserve(o, 2 * (n - emit_from) + 64)) {
+        w->err = 1;
+        return -5;
+    }
+    op = o->p + o->len;
+    acc = w->buf;
+    cnt = (unsigned)w->cnt;
+    FAST_FLUSH();
+
+    /* every pair but the last ends with a match; runs of <= 6 literals are
+     * written without branches by masking the unused slots to zero */
+    for (s = 0; s + 2 < nseq; s += 2) {
+        uint32_t r = seq[s];
+        Tok tok = seq[s + 1];
+        unsigned k = (tok >> TOK_CLASS_SHIFT) & 0xFu;
+        uint32_t d = tok & 0x7FFFu;
+        FAST_PUT(emitA[p[0]] & (0u - (uint32_t)(r > 0)));
+        FAST_PUT(emitA[p[1]] & (0u - (uint32_t)(r > 1)));
+        FAST_PUT(emitA[p[2]] & (0u - (uint32_t)(r > 2)));
+        FAST_FLUSH();
+        FAST_PUT(emitA[p[3]] & (0u - (uint32_t)(r > 3)));
+        FAST_PUT(emitA[p[4]] & (0u - (uint32_t)(r > 4)));
+        FAST_PUT(emitA[p[5]] & (0u - (uint32_t)(r > 5)));
+        FAST_FLUSH();
+        if (r > 6) {
+            const uint8_t *q = p + 6, *end = p + r;
+            do {
+                size_t left = (size_t)(end - q);
+                FAST_PUT(emitA[q[0]]);
+                FAST_PUT(emitA[q[1]] & (0u - (uint32_t)(left > 1)));
+                FAST_PUT(emitA[q[2]] & (0u - (uint32_t)(left > 2)));
+                FAST_FLUSH();
+                q += 3;
+            } while (q < end);
+        }
+        p += r;
+        FAST_PUT(emitA[256 + k]);
+        acc |= (uint64_t)((d - fast_xbase[k]) & fast_xmask[k]) << cnt;
+        cnt += fast_xbits[k];
+        FAST_PUT(emitB[(tok >> TOK_LEN_SHIFT) & 0xFFu]);
+        FAST_FLUSH();
+    }
+    {
+        const uint8_t *end = p + (nseq ? seq[s] : 0);
+        while (end - p >= 3) {
+            FAST_PUT(emitA[p[0]]);
+            FAST_PUT(emitA[p[1]]);
+            FAST_PUT(emitA[p[2]]);
+            FAST_FLUSH();
+            p += 3;
+        }
+        while (p < end)
+            FAST_PUT(emitA[*p++]);
+        FAST_FLUSH();
+    }
+    FAST_PUT(emitA[271]);
+    acc |= (uint64_t)AIN_EOF_EXTRA << cnt;
+    cnt += 14;
+    acc |= (uint64_t)(final ? 1 : 0) << cnt;
+    cnt += 1;
+    FAST_FLUSH();
+    o->len = (size_t)(op - o->p);
+    w->buf = acc;
+    w->cnt = (int)cnt;
+    return 0;
+}
+
+#undef FAST_PUT
+#undef FAST_FLUSH
 
 typedef struct { int len, dist, saved; } CostMatch;
 
@@ -1835,6 +2261,9 @@ static int emit_block(BitWriter *w, const uint8_t *in, size_t n,
     int npass;
     if (w->err)
         return -5;
+    if (speed == 8)
+        return emit_block_fast(w, in, n, emit_from, toks, ntok,
+                               freqA, freqB, final);
     if (speed == 3)
         return emit_block_body(w, toks, ntok, freqA, freqB, final, 0);
     ain_buf_init(&best);
@@ -1916,7 +2345,7 @@ int ain_encode_stream(const uint8_t *in, size_t inlen, AinBuf *out, int speed)
 
     memset(freqA, 0, sizeof freqA);
     memset(freqB, 0, sizeof freqB);
-    if (speed < 1 || (speed > 3 && speed != 9))
+    if (speed < 1 || (speed > 3 && speed != 8 && speed != 9))
         speed = 2;
     if (lz_parse(in, inlen, &toks, &ntok, freqA, freqB, speed))
         return -1;
@@ -1944,8 +2373,10 @@ int ain_encode_stream(const uint8_t *in, size_t inlen, AinBuf *out, int speed)
  * ain_enc_feed() calls (bits in flight stay inside the writer). */
 
 typedef struct {
-    AinTask task;
+    AinWorker *worker;
     uint8_t *input;
+    Tok *toks;
+    int *prev;
     size_t n, history;
     int speed, final, rc;
     AinBuf output;
@@ -1954,13 +2385,6 @@ typedef struct {
     size_t sequence;
 #endif
 } EncJob;
-
-typedef struct {
-    AinWorker *worker;
-    AinWorkQueue *queue;
-    Tok *toks;
-    int *prev;
-} EncWorker;
 
 typedef struct {
     size_t bytes;
@@ -1988,9 +2412,6 @@ struct AinEncS {
     int         blocks;     /* blocks flushed so far                    */
     unsigned    threads, started;
     EncJob     *jobs;
-    EncWorker  *workers;
-    AinWorkQueue *queue;
-    size_t      job_count;
     size_t      submitted, collected;
     int         failed, finished;
     EncCheckpoint *checkpoints;
@@ -2030,11 +2451,11 @@ AinEncS *ain_enc_open_mt(AinBuf *out, int speed, size_t chunk, unsigned threads)
     AinEncS *e = (AinEncS *)calloc(1, sizeof *e);
     if (!e)
         return NULL;
-    if (speed < 1 || (speed > 3 && speed != 9))
+    if (speed < 1 || (speed > 3 && speed != 8 && speed != 9))
         speed = 2;
     if (chunk < 65536)
         chunk = 65536;                   /* keep reload overhead sane */
-    if (chunk > INT_MAX - AIN_WINDOW || chunk > SIZE_MAX / sizeof(Tok)) {
+    if (chunk > INT_MAX - AIN_WINDOW || chunk > SIZE_MAX / sizeof(Tok) - 16) {
         free(e);
         return NULL;
     }
@@ -2059,7 +2480,7 @@ AinEncS *ain_enc_open_mt(AinBuf *out, int speed, size_t chunk, unsigned threads)
     e->threads = threads;
     e->cap = AIN_WINDOW + chunk;
     e->buf  = (uint8_t *)malloc(e->cap);
-    e->toks = (Tok *)malloc(chunk * sizeof(Tok));
+    e->toks = (Tok *)malloc((chunk + 16) * sizeof(Tok));
     e->prev = (int *)malloc(AIN_WINDOW * sizeof(int));
     if (!e->buf || !e->toks || !e->prev) {
         ain_enc_free(e);
@@ -2073,23 +2494,16 @@ AinEncS *ain_enc_open_mt(AinBuf *out, int speed, size_t chunk, unsigned threads)
 
 void ain_enc_free(AinEncS *e)
 {
-    size_t i;
+    unsigned i;
     if (!e)
         return;
-    ain_queue_stop(e->queue);
-    if (e->workers) {
-        for (i = 0; i < e->threads; i++) {
-            ain_worker_free(e->workers[i].worker);
-            free(e->workers[i].toks);
-            free(e->workers[i].prev);
-        }
-        free(e->workers);
-    }
-    ain_queue_free(e->queue);
     if (e->jobs) {
-        for (i = 0; i < e->job_count; i++) {
+        for (i = 0; i < e->threads; i++) {
             EncJob *job = &e->jobs[i];
+            ain_worker_free(job->worker);
             free(job->input);
+            free(job->toks);
+            free(job->prev);
             ain_buf_free(&job->output);
         }
         free(e->jobs);
@@ -2104,64 +2518,51 @@ void ain_enc_free(AinEncS *e)
 
 static void enc_worker(void *arg)
 {
-    EncWorker *worker = (EncWorker *)arg;
-    AinTask *task;
-    while ((task = ain_queue_take(worker->queue)) != NULL) {
-        EncJob *job = (EncJob *)task->arg;
-        uint64_t freqA[AIN_SYMS_A] = {0}, freqB[AIN_SYMS_B] = {0};
-        size_t ntok = 0;
-        job->output.len = 0;
-        bw_init(&job->writer, &job->output);
-        job->rc = 0;
+    EncJob *job = (EncJob *)arg;
+    uint64_t freqA[AIN_SYMS_A] = {0}, freqB[AIN_SYMS_B] = {0};
+    size_t ntok = 0;
+    job->output.len = 0;
+    bw_init(&job->writer, &job->output);
+    job->rc = 0;
 #ifdef AIN_TEST_MT
-        job->rc = ain_test_worker_begin(job->sequence);
+    job->rc = ain_test_worker_begin(job->sequence);
 #endif
-        if (!job->rc && job->n > job->history)
-            job->rc = lz_parse_ex(job->input, job->n, job->history,
-                                  worker->toks, worker->prev, freqA, freqB,
-                                  job->speed, &ntok);
-        if (!job->rc)
-            job->rc = emit_block(&job->writer, job->input, job->n, job->history,
-                                 worker->toks, ntok, freqA, freqB, job->final,
-                                 job->speed);
+    if (!job->rc && job->n > job->history)
+        job->rc = lz_parse_ex(job->input, job->n, job->history,
+                              job->toks, job->prev, freqA, freqB,
+                              job->speed, &ntok);
+    if (!job->rc)
+        job->rc = emit_block(&job->writer, job->input, job->n, job->history,
+                             job->toks, ntok, freqA, freqB, job->final,
+                             job->speed);
 #ifdef AIN_TEST_MT
-        ain_test_worker_end(job->sequence);
+    ain_test_worker_end(job->sequence);
 #endif
-        ain_queue_complete(worker->queue, task);
-    }
 }
 
 static int enc_start_workers(AinEncS *e)
 {
     unsigned i;
-    size_t extra;
 #ifdef AIN_TEST_MT
     if (ain_test_pool_failure(0))
         return -1;
 #endif
-    /* Bound queued input independently of the per-worker parser scratch. */
-    extra = ((size_t)64 << 20) / e->cap;
-    if (extra > 3 * (size_t)e->threads)
-        extra = 3 * (size_t)e->threads;
-    e->job_count = e->threads + extra;
-    e->queue = ain_queue_create();
-    e->jobs = (EncJob *)calloc(e->job_count, sizeof *e->jobs);
-    e->workers = (EncWorker *)calloc(e->threads, sizeof *e->workers);
-    if (!e->queue || !e->jobs || !e->workers)
+    e->jobs = (EncJob *)calloc(e->threads, sizeof *e->jobs);
+    if (!e->jobs)
         return -1;
     for (i = 0; i < e->threads; i++) {
-        EncWorker *worker = &e->workers[i];
+        EncJob *job = &e->jobs[i];
 #ifdef AIN_TEST_MT
         if (ain_test_pool_failure(e->started))
             return -1;
 #endif
-        worker->queue = e->queue;
-        worker->toks = (Tok *)malloc((e->cap - AIN_WINDOW) * sizeof(Tok));
-        worker->prev = (int *)malloc(AIN_WINDOW * sizeof(int));
-        if (!worker->toks || !worker->prev)
+        job->input = (uint8_t *)malloc(e->cap);
+        job->toks = (Tok *)malloc((e->cap - AIN_WINDOW + 16) * sizeof(Tok));
+        job->prev = (int *)malloc(AIN_WINDOW * sizeof(int));
+        if (!job->input || !job->toks || !job->prev)
             return -1;
-        worker->worker = ain_worker_create(enc_worker, worker);
-        if (!worker->worker || ain_worker_submit(worker->worker))
+        job->worker = ain_worker_create(enc_worker, job);
+        if (!job->worker)
             return -1;
         e->started++;
     }
@@ -2178,20 +2579,11 @@ static int enc_start_workers(AinEncS *e)
 static int enc_collect(AinEncS *e, int wait)
 {
     while (e->collected < e->submitted) {
-        EncJob *job = &e->jobs[e->collected % e->job_count];
-        int result = ain_queue_wait(e->queue, &job->task, wait);
-        size_t pos = 0;
-        if (!result) {
-            unsigned i;
-            if (!wait)
-                return 0;
-            /* A callback that exits its thread cannot signal task completion. */
-            for (i = 0; i < e->started; i++)
-                if (ain_worker_wait(e->workers[i].worker, 0))
-                    return -1;
-            continue;
-        }
-        if (job->rc || job->writer.err)
+        EncJob *job = &e->jobs[e->collected % e->threads];
+        int result = ain_worker_wait(job->worker, wait);
+        if (!result)
+            return 0;
+        if (result < 0 || job->rc || job->writer.err)
             return -1;
 #ifdef AIN_TEST_MT
         if (ain_test_output_failure()) {
@@ -2200,14 +2592,8 @@ static int enc_collect(AinEncS *e, int wait)
         }
 #endif
         /* Append without padding: block boundaries need not be byte aligned. */
-        while (job->output.len - pos >= 4) {
-            uint32_t v;
-            memcpy(&v, job->output.p + pos, sizeof v);
-            bw_write(&e->w, 32, v);
-            pos += 4;
-        }
-        while (pos < job->output.len)
-            bw_write(&e->w, 8, job->output.p[pos++]);
+        if (bw_append_bytes(&e->w, job->output.p, job->output.len))
+            return -1;
         bw_write(&e->w, job->writer.cnt, (uint32_t)job->writer.buf);
         if (e->w.err)
             return -1;
@@ -2225,20 +2611,23 @@ static int enc_flush_block(AinEncS *e, int final)
     size_t n = e->H + e->len;
     size_t ntok = 0, keep;
     uint64_t freqA[AIN_SYMS_A], freqB[AIN_SYMS_B];
+    int handed_off = 0;
 
     if (e->threads > 1 && (!final || e->jobs)) {
         EncJob *job;
         if (!e->jobs && enc_start_workers(e))
             return -1;
-        if (e->submitted - e->collected == e->job_count && enc_collect(e, 1))
+        if (e->submitted - e->collected == e->threads && enc_collect(e, 1))
             return -1;
-        job = &e->jobs[e->submitted % e->job_count];
-        if (!job->input) {
-            job->input = (uint8_t *)malloc(e->cap);
-            if (!job->input)
-                return -1;
+        job = &e->jobs[e->submitted % e->threads];
+        {
+            /* hand the filled buffer to the job; its old (collected)
+             * buffer becomes the staging buffer */
+            uint8_t *t = job->input;
+            job->input = e->buf;
+            e->buf = t;
+            handed_off = 1;
         }
-        memcpy(job->input, e->buf, n);
         job->n = n;
         job->history = e->H;
         job->speed = e->speed;
@@ -2246,8 +2635,7 @@ static int enc_flush_block(AinEncS *e, int final)
 #ifdef AIN_TEST_MT
         job->sequence = e->submitted;
 #endif
-        job->task.arg = job;
-        if (ain_queue_submit(e->queue, &job->task))
+        if (ain_worker_submit(job->worker))
             return -1;
         e->submitted++;
     } else {
@@ -2270,8 +2658,13 @@ static int enc_flush_block(AinEncS *e, int final)
     e->blocks++;
     /* keep the tail as window history for the next block */
     keep = n < AIN_WINDOW ? n : AIN_WINDOW;
-    if (keep)
-        memmove(e->buf, e->buf + n - keep, keep);
+    if (keep) {
+        if (handed_off)
+            memcpy(e->buf, e->jobs[(e->submitted - 1) % e->threads].input +
+                   n - keep, keep);
+        else
+            memmove(e->buf, e->buf + n - keep, keep);
+    }
     e->H = keep;
     e->len = 0;
     return 0;

@@ -7,6 +7,7 @@
 #define _CRT_SECURE_NO_WARNINGS 1
 #include "fs.h"
 #include "ain.h"
+#include "thread.h"
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -1773,17 +1774,20 @@ int ain_write_mt(const char *archpath, int method, const AinEnt *ents, int n,
     FILE *f;
     AinBuf data, idx, recs;
     uint32_t *offs;
-    int i, rc = 0, g_on = 0, m9 = method == 9;
+    int i, rc = 0, g_on = 0, m9 = method == 9, m8 = method == 8;
     uint16_t gseed[3] = { 0 };
     uint32_t ts_now;
     uint8_t h[AIN_HDR_SIZE];
 
     if (m9)
         method = 1;
+    if (m8)
+        method = 3;
     if (m9 && speed == 1)
         speed = 9;
     if (n < 0 || n > 65535 || method < 1 || method > 4 ||
-        speed < 1 || ((speed > 3) && !(m9 && speed == 9)) || threads > 256)
+        speed < 1 || ((speed > 3) && !(m9 && speed == 9) && !(m8 && speed == 8)) ||
+        threads > 256)
         return -1;
     if (frag && n)
         return write_indexed_volumes(archpath, method, ents, NULL, NULL, n, frag,
@@ -1980,7 +1984,8 @@ out:
  * the archive size:
  *   m4: raw copy, per-member checksums over the stored bytes
  *   m1..3: fed through the multi-block encoder (tree reload every 64 KiB
- *          at speeds 1 and 2, 2 MiB at speed 3; window history carried across blocks)
+ *          at speeds 1 and 2, 2 MiB at speeds 3 and 8 (-m8); window history
+ *          carried across blocks)
  * A placeholder header reserves room and is patched at close; the index is
  * assembled in memory (metadata records only).  Garbled sets XOR through a
  * running keystream, and checksums cover the bytes as written (encrypted),
@@ -1991,30 +1996,123 @@ out:
 #define AIN_CHUNK (2u << 20)
 #define AIN_CHUNK_ADAPTIVE (64u << 10) /* adapt trees to local symbol frequencies */
 
+/* Archive output.  Writes are staged in two buffers and a worker thread
+ * writes the full one while the caller fills the other; without a worker
+ * the writes are synchronous. */
+#define AIN_WB_SIZE ((size_t)1 << 22)
+
 typedef struct {
     FILE *file;
+    AinWorker *worker;
+    uint8_t *buf[2];
+    size_t fill;                  /* bytes staged in buf[cur]              */
+    int cur;
+    int busy;                     /* worker owns buf[cur ^ 1]              */
+    int err;
+    const uint8_t *wp;            /* worker job                            */
+    size_t wn;
+    int wfail;
 } VolumeOutput;
+
+static void volume_output_work(void *arg)
+{
+    VolumeOutput *out = (VolumeOutput *)arg;
+    out->wfail = fwrite(out->wp, 1, out->wn, out->file) != out->wn;
+}
 
 static int volume_output_open(VolumeOutput *out, const char *path)
 {
     memset(out, 0, sizeof *out);
     out->file = fopen(path, "wb");
-    return out->file ? 0 : -1;
+    if (!out->file)
+        return -1;
+    out->buf[0] = (uint8_t *)malloc(2 * AIN_WB_SIZE);
+    if (out->buf[0]) {
+        out->buf[1] = out->buf[0] + AIN_WB_SIZE;
+        out->worker = ain_worker_create(volume_output_work, out);
+        if (!out->worker) {
+            free(out->buf[0]);
+            out->buf[0] = out->buf[1] = NULL;
+        }
+    }
+    return 0;
+}
+
+static int volume_output_join(VolumeOutput *out)
+{
+    if (out->busy) {
+        out->busy = 0;
+        if (ain_worker_wait(out->worker, 1) != 1 || out->wfail)
+            out->err = 1;
+    }
+    return out->err ? -1 : 0;
+}
+
+/* hands the staged buffer to the worker */
+static int volume_output_submit(VolumeOutput *out)
+{
+    if (volume_output_join(out))
+        return -1;
+    if (!out->fill)
+        return 0;
+    out->wp = out->buf[out->cur];
+    out->wn = out->fill;
+    if (ain_worker_submit(out->worker)) {
+        out->err = 1;
+        return -1;
+    }
+    out->busy = 1;
+    out->cur ^= 1;
+    out->fill = 0;
+    return 0;
 }
 
 static int volume_output_write(VolumeOutput *out, const uint8_t *p, size_t n)
 {
-    return fwrite(p, 1, n, out->file) == n ? 0 : -1;
+    if (out->err)
+        return -1;
+    if (!out->worker)
+        return fwrite(p, 1, n, out->file) == n ? 0 : -1;
+    while (n) {
+        size_t take = AIN_WB_SIZE - out->fill;
+        if (take > n)
+            take = n;
+        memcpy(out->buf[out->cur] + out->fill, p, take);
+        out->fill += take;
+        p += take;
+        n -= take;
+        if (out->fill == AIN_WB_SIZE && volume_output_submit(out))
+            return -1;
+    }
+    return 0;
+}
+
+/* writes everything staged and flushes the stream */
+static int volume_output_flush(VolumeOutput *out)
+{
+    if (!out->file)
+        return -1;
+    if (out->worker && (volume_output_submit(out) || volume_output_join(out)))
+        return -1;
+    return fflush(out->file) ? -1 : 0;
 }
 
 static int volume_output_close(VolumeOutput *out)
 {
     int rc = 0;
     if (out->file) {
+        if (out->worker) {
+            if (volume_output_submit(out) || volume_output_join(out))
+                rc = -1;
+            ain_worker_free(out->worker);
+            out->worker = NULL;
+        }
         if (fclose(out->file))
             rc = -1;
         out->file = NULL;
     }
+    free(out->buf[0]);
+    out->buf[0] = out->buf[1] = NULL;
     return rc;
 }
 
@@ -2035,16 +2133,21 @@ static int sink_write(Sink *s, const uint8_t *p, size_t n, uint16_t *acc)
     while (off < n) {
         size_t take = n - off;
         uint16_t cs;
+        const uint8_t *src;
         if (take > sizeof s->xbuf)
             take = sizeof s->xbuf;
-        memcpy(s->xbuf, p + off, take);
-        if (s->garble)
+        if (s->garble) {
+            memcpy(s->xbuf, p + off, take);
             ain_garble_run(&s->gst, s->xbuf, take);
-        cs = sum16(s->xbuf, take);
+            src = s->xbuf;
+        } else {
+            src = p + off;
+        }
+        cs = sum16(src, take);
         s->sum = (uint16_t)(s->sum + cs);
         if (acc)
             *acc = (uint16_t)(*acc + cs);
-        if (volume_output_write(s->output, s->xbuf, take))
+        if (volume_output_write(s->output, src, take))
             return -1;
         off += take;
     }
@@ -2565,17 +2668,99 @@ int ain_create(const char *archpath, int method, const char **names, int nfiles,
     return ain_create_mt(archpath, method, names, nfiles, frag, speed, pw, 1);
 }
 
+/* Read-ahead for solid adds: one I/O worker reads the next buffer while the
+ * caller compresses the current one, so file reads overlap compression. */
+#define AIN_RA_SIZE ((size_t)1 << 22)
+
+typedef struct {
+    AinWorker *worker;
+    FILE *f;
+    uint8_t *buf;
+    uint8_t *dst;
+    size_t got;
+    int err, cur, pending;
+} ReadAhead;
+
+static void ra_read(void *arg)
+{
+    ReadAhead *ra = (ReadAhead *)arg;
+    ra->got = fread(ra->dst, 1, AIN_RA_SIZE, ra->f);
+    ra->err = ferror(ra->f) != 0;
+}
+
+static void ra_open(ReadAhead *ra)
+{
+    memset(ra, 0, sizeof *ra);
+    ra->buf = (uint8_t *)malloc(2 * AIN_RA_SIZE);
+    if (ra->buf)
+        ra->worker = ain_worker_create(ra_read, ra);
+}
+
+static void ra_drain(ReadAhead *ra)
+{
+    if (ra->pending)
+        ain_worker_wait(ra->worker, 1);
+    ra->pending = 0;
+}
+
+static void ra_close(ReadAhead *ra)
+{
+    ra_drain(ra);
+    ain_worker_free(ra->worker);
+    free(ra->buf);
+    ra->worker = NULL;
+    ra->buf = NULL;
+}
+
+static int ra_submit(ReadAhead *ra)
+{
+    ra->dst = ra->buf + (size_t)ra->cur * AIN_RA_SIZE;
+    if (ain_worker_submit(ra->worker))
+        return -1;
+    ra->pending = 1;
+    return 0;
+}
+
+static int ra_start(ReadAhead *ra, FILE *f)
+{
+    if (!ra->worker)
+        return -1;
+    ra->f = f;
+    ra->cur = 0;
+    return ra_submit(ra);
+}
+
+/* Next buffer in *p and its size in *got (0 at end); -1 on read failure. */
+static int ra_next(ReadAhead *ra, const uint8_t **p, size_t *got)
+{
+    *got = 0;
+    if (!ra->pending)
+        return 0;
+    ra->pending = 0;
+    if (ain_worker_wait(ra->worker, 1) != 1 || ra->err)
+        return -1;
+    *p = ra->dst;
+    *got = ra->got;
+    if (ra->got == AIN_RA_SIZE) {
+        ra->cur ^= 1;
+        if (ra_submit(ra))
+            return -1;
+    }
+    return 0;
+}
+
 int ain_create_mt(const char *archpath, int method, const char **names, int nfiles,
                   unsigned long long frag, int speed, const char *pw,
                   unsigned threads)
 {
+    ReadAhead ra;
     VolumeOutput output;
     Sink sink;
     AinBuf recs, idx, eout;
     AinEncS *enc = NULL;
     uint8_t *attr;
     uint32_t *ts, *osz;
-    int i, rc = 0, output_open = 0, m9 = method == 9;
+    int i, rc = 0, output_open = 0, m9 = method == 9, m8 = method == 8;
     int solid = method != AIN_M_STORE;
     int have_g = pw && *pw;
     uint32_t local_idxoff;
@@ -2586,8 +2771,11 @@ int ain_create_mt(const char *archpath, int method, const char **names, int nfil
     AinProgress progress;
     double started = ain_fs_time();
 
+    memset(&ra, 0, sizeof ra);
     if (m9)
         method = 1;
+    if (m8)
+        method = 3;
     if (m9 && speed == 1)
         speed = 9;
     if (started < 0 || nfiles <= 0 || method < 1 || method > 4)
@@ -2650,6 +2838,7 @@ int ain_create_mt(const char *archpath, int method, const char **names, int nfil
             rc = -2;
             goto done;
         }
+        ra_open(&ra);
     }
     ain_progress_begin(&progress, "Adding", total);
 
@@ -2673,21 +2862,37 @@ int ain_create_mt(const char *archpath, int method, const char **names, int nfil
         }
         ts[i] = ain_fs_dostime(names[i]);
         if (solid) {
-            while ((got = fread(rb, 1, sizeof rb, g)) > 0) {
+            int use_ra = !ra_start(&ra, g);
+            for (;;) {
+                const uint8_t *chunk = rb;
+                if (!use_ra) {
+                    got = fread(rb, 1, sizeof rb, g);
+                } else if (ra_next(&ra, &chunk, &got)) {
+                    ra_drain(&ra);
+                    fclose(g);
+                    fprintf(stderr, "error: cannot read %s\n", names[i]);
+                    rc = -5;
+                    goto done;
+                }
+                if (!got)
+                    break;
                 read_bytes += got;
                 if (read_bytes > osz[i]) {
+                    ra_drain(&ra);
                     fclose(g);
                     fprintf(stderr, "error: file size changed while reading %s\n", names[i]);
                     rc = -5;
                     goto done;
                 }
-                if (ain_enc_feed(enc, rb, got)) {
+                if (ain_enc_feed(enc, chunk, got)) {
+                    ra_drain(&ra);
                     fclose(g);
                     fprintf(stderr, "error: encoding failed\n");
                     rc = -7;
                     goto done;
                 }
                 if (eout.len && sink_write(&sink, eout.p, eout.len, NULL)) {
+                    ra_drain(&ra);
                     fclose(g);
                     rc = -10;
                     goto done;
@@ -2774,7 +2979,7 @@ int ain_create_mt(const char *archpath, int method, const char **names, int nfil
         goto done;
     }
     index_sum = sum16(idx.p, idx.len);
-    if (!output.file || fflush(output.file)) {
+    if (volume_output_flush(&output)) {
         rc = -10;
         goto done;
     }
@@ -2825,6 +3030,7 @@ int ain_create_mt(const char *archpath, int method, const char **names, int nfil
         rc = -1;
 
 done:
+    ra_close(&ra);
     if (enc)
         ain_enc_free(enc);
     ain_buf_free(&eout);

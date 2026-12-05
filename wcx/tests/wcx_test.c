@@ -31,7 +31,7 @@ static int expected_method = 3;
 
 static int method_selection(int method)
 {
-    return method == 9 ? 4 : method - 1;
+    return method == 9 ? 5 : method == 8 ? 4 : method - 1;
 }
 
 static void path(char *dest, const char *dir, const char *name)
@@ -280,6 +280,122 @@ static int check_archive(char *archive, int operation, int expected)
     return count;
 }
 
+static void check_duplicate_replacements(void)
+{
+    char file[MAX_PATH], archive[MAX_PATH], temp[MAX_PATH];
+    HANDLE handle;
+    tHeaderDataEx header;
+
+    path(file, input, "sub\\alpha.txt");
+    write_file(file, "nested replacement", 18);
+    path(archive, root, "duplicates.ain");
+    CHECK(api.pack(archive, NULL, input,
+                   "alpha.txt\0sub\\alpha.txt\0ALPHA.TXT\0", 0) == 0);
+    handle = open_archive(archive);
+    if (handle) {
+        CHECK(api.read(handle, &header) == 0 && !strcmp(header.FileName, "ALPHA.TXT"));
+        CHECK(api.process(handle, PK_EXTRACT, output, NULL) == 0);
+        path(file, input, "alpha.txt");
+        path(temp, output, "ALPHA.TXT");
+        CHECK(equal_files(file, temp));
+        CHECK(api.read(handle, &header) == E_END_ARCHIVE);
+        CHECK(api.close(handle) == 0);
+    }
+    CHECK(api.pack(archive, NULL, input, "sub\\alpha.txt\0", 0) == 0);
+    handle = open_archive(archive);
+    if (handle) {
+        CHECK(api.read(handle, &header) == 0 && !strcmp(header.FileName, "alpha.txt"));
+        CHECK(api.process(handle, PK_EXTRACT, output, NULL) == 0);
+        path(file, input, "sub\\alpha.txt");
+        path(temp, output, "alpha.txt");
+        CHECK(equal_files(file, temp));
+        CHECK(api.read(handle, &header) == E_END_ARCHIVE);
+        CHECK(api.close(handle) == 0);
+    }
+    printf("PASS case-insensitive duplicate and flattened-name replacement\n");
+}
+
+static void check_many_replacements(void)
+{
+    char file[MAX_PATH], archive[MAX_PATH], saved[MAX_PATH], list[1024], *p = list;
+    HANDLE handle;
+    tHeaderDataEx header;
+    int i;
+
+    for (i = 0; i < 80; ++i) {
+        int n = sprintf(p, "f%03d.txt", i);
+        path(file, input, p);
+        write_file(file, p, (size_t)n);
+        p += n + 1;
+    }
+    *p = 0;
+    path(archive, root, "many.ain");
+    CHECK(api.pack(archive, NULL, input, list, PK_PACK_SAVE_PATHS) == 0);
+    CHECK(api.pack(archive, NULL, input, "F010.TXT\0F079.TXT\0", PK_PACK_SAVE_PATHS) == 0);
+    path(saved, root, "many-saved.ain");
+    CHECK(CopyFileA(archive, saved, FALSE));
+    cancel_mode = 1;
+    CHECK(api.pack(archive, NULL, input, list, PK_PACK_SAVE_PATHS) == E_EABORTED);
+    cancel_mode = 0;
+    CHECK(equal_files(archive, saved));
+    handle = open_archive(archive);
+    if (handle) {
+        for (i = 0; i < 80; ++i) {
+            char expected[16];
+            sprintf(expected, i == 10 || i == 79 ? "F%03d.TXT" : "f%03d.txt", i);
+            CHECK(api.read(handle, &header) == 0 && !strcmp(header.FileName, expected));
+            CHECK(api.process(handle, PK_SKIP, NULL, NULL) == 0);
+        }
+        CHECK(api.read(handle, &header) == E_END_ARCHIVE);
+        CHECK(api.close(handle) == 0);
+    }
+    printf("PASS many entries and ordered replacements\n");
+}
+
+static void check_extension_order(void)
+{
+    static const char *expected[] = {
+        "README", "sub.with.dot\\plain", "sub\\beta.bin", "UPPER.BIN",
+        "empty.bin", "alpha.txt", "sub\\alpha.txt", "new.aaa"
+    };
+    char file[MAX_PATH], archive[MAX_PATH];
+    HANDLE handle;
+    tHeaderDataEx header;
+    int i, pass;
+
+    path(file, input, "README");
+    write_file(file, "readme", 6);
+    path(file, input, "UPPER.BIN");
+    write_file(file, "upper", 5);
+    path(file, input, "sub.with.dot");
+    CHECK(CreateDirectoryA(file, NULL));
+    path(file, input, "sub.with.dot\\plain");
+    write_file(file, "plain", 5);
+    path(file, input, "new.aaa");
+    write_file(file, "new", 3);
+    path(archive, root, "order.ain");
+    CHECK(api.pack(archive, NULL, input,
+                   "alpha.txt\0sub\\beta.bin\0README\0UPPER.BIN\0"
+                   "sub.with.dot\\plain\0empty.bin\0sub\\alpha.txt\0",
+                   PK_PACK_SAVE_PATHS) == 0);
+    for (pass = 0; pass < 2; ++pass) {
+        if (pass)
+            CHECK(api.pack(archive, NULL, input, "README\0new.aaa\0",
+                           PK_PACK_SAVE_PATHS) == 0);
+        handle = open_archive(archive);
+        if (handle) {
+            for (i = 0; i < 7 + pass; ++i) {
+                CHECK(api.read(handle, &header) == 0 &&
+                      !strcmp(header.FileName, expected[i]));
+                CHECK(api.process(handle, PK_SKIP, NULL, NULL) == 0);
+            }
+            CHECK(api.read(handle, &header) == E_END_ARCHIVE);
+            CHECK(api.close(handle) == 0);
+        }
+    }
+    printf("PASS stable extension grouping and update order\n");
+}
+
 static void remove_tree(const char *dir)
 {
     WIN32_FIND_DATAA data;
@@ -350,7 +466,7 @@ int main(int argc, char **argv)
     unsigned char *data;
     unsigned random = 17;
     int i, method, encrypted, method_index;
-    static const int methods[] = { 1, 2, 3, 4, 9 };
+    static const int methods[] = { 1, 2, 3, 4, 8, 9 };
     HANDLE handle;
     tHeaderData legacy;
     tHeaderDataEx header;
@@ -397,26 +513,44 @@ int main(int argc, char **argv)
     }
     api.progress(INVALID_HANDLE_VALUE, progress);
 
-    for (method_index = 0; method_index < 5; ++method_index) {
+    if (argc > 1 && !strcmp(argv[1], "--headless")) {
+        check_duplicate_replacements();
+        check_many_replacements();
+        check_extension_order();
+        free(data);
+        CHECK(FreeLibrary(plugin_module));
+        if (!failures)
+            remove_tree(root);
+        else
+            printf("Test files retained in %s\n", root);
+        return failures ? 1 : 0;
+    }
+
+    for (method_index = 0; method_index < 6; ++method_index) {
         method = methods[method_index];
         snprintf(temp, sizeof temp, "method%d.ain", method);
         path(archive, root, temp);
         configure(method, 0, 2);
         CHECK(api.pack(archive, NULL, input, all_files, PK_PACK_SAVE_PATHS) == 0);
         CHECK(api.detect(archive));
-        check_method(archive, method == 9 ? 1 : method);
+        check_method(archive, method == 9 ? 1 : method == 8 ? 3 : method);
         progressed = 0;
         check_archive(archive, PK_EXTRACT, 3);
         CHECK(progressed == 480000);
         check_archive(archive, PK_TEST, 3);
         handle = open_archive(archive);
         if (handle) {
-            CHECK(api.legacy(handle, &legacy) == 0 && !strcmp(legacy.FileName, "alpha.txt"));
+            CHECK(api.legacy(handle, &legacy) == 0 && !strcmp(legacy.FileName, "sub\\beta.bin"));
             CHECK(api.process(handle, PK_SKIP, NULL, NULL) == 0);
             CHECK(api.close(handle) == 0);
         }
         printf("PASS method %d list/extract/test/legacy ABI\n", method);
     }
+
+    configure(4, 0, 1);
+    check_duplicate_replacements();
+    check_many_replacements();
+    check_extension_order();
 
     path(archive, root, "method2.ain");
     path(file, input, "alpha.txt");
@@ -434,7 +568,7 @@ int main(int argc, char **argv)
     printf("PASS replacement, subpaths, flattening, deletion\n");
 
     for (encrypted = 0; encrypted <= 1; ++encrypted) {
-        for (method_index = 0; method_index < 5; ++method_index) {
+        for (method_index = 0; method_index < 6; ++method_index) {
             method = methods[method_index];
             HANDLE responder = NULL;
             if (encrypted) {

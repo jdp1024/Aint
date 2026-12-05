@@ -39,10 +39,12 @@ Or build, test, and package separately:
 
 Or run `.\wcx\test.ps1` to build and test both architectures. Test executables
 simulate the WCX host, operate the real configuration dialog automatically,
-and verify roundtrips for methods 1..4 and ultra method 9,
+and verify roundtrips for methods 1..4, fastest method 8 and ultra method 9,
 serial/automatic/explicit workers,
 passwords, split-volume size limits, updates, deletion, cancellation, checksum
 errors, rollback, and the original split-volume fixtures.
+For replacement and cancellation checks without dialogs, run
+`.\wcx\build\x64\wcx_test.exe --headless` (or use the x86 build).
 
 CMake can also generate a Visual Studio solution:
 
@@ -74,9 +76,17 @@ plugin. Alternatively:
 
 | Setting | Values |
 |---|---|
-| Compression | 1 best/slow; 2 normal (default); 3 fast; 4 store; 9 ultra |
+| Compression | 1 best/slow; 2 normal (default); 3 fast; 4 store; 8 fastest (LZ4-like speed, method-3 format); 9 ultra |
 | Volume size | KiB; 0 = single archive (default), 1..16383 = split |
 | Worker threads | 0 = automatic (default), 1 = serial, 2..256 = explicit |
+
+To compare with `aint a -m3 -j64`, select compression method 3 and 64 worker
+threads in the plugin. The default method and automatic worker count differ
+from those options. Like CLI creation, the plugin groups files by extension
+when creating an archive, preserving the host's order within each group.
+Updates retain the existing member order and append new members in host order.
+The plugin buffers input before compression while CLI creation streams it;
+memory use, compression ratio, and timing can differ.
 
 Split archives use `name.ain`, `name.001`, `name.002`, etc. Every volume,
 including its header and compressed index, fits the configured size.

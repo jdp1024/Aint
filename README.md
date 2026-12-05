@@ -87,6 +87,9 @@ following optimizations have been made:
 * SIMD acceleration. I see a 2x speedup in most cases versus the original
 C version. See the Performance section.
 
+* Faster compression through inlined match comparisons, combined token bit
+  writes, and bulk assembly of parallel blocks without padding.
+
 * Faster decompression and verification: adaptive 8/10-bit Huffman lookups and
 specialized repeated-byte matches.
 
@@ -108,6 +111,10 @@ to those produced by the original tool.
 candidate limit; it still writes the standard method-1 archive format.
 `-m9` is usually 2x slower than `-m1` and gains only very small compression
 ratio benefit.
+`-m8` is a speed-first mode: an LZ4-style single-probe greedy parser with
+a 4K-entry hash table, followed by a branch-light Huffman emitter. It
+writes the standard method-3 archive format, so any AIN decoder can extract
+it.
 
 * Stream analysis to dump detailed information: everything you need to
 know about the internals of an AIN file. See the `s` command.
@@ -210,6 +217,33 @@ ratio.
 `-m9` result is not included. It brings about less than 0.5% extra compression
 ratio and is usually 2x slower than `-m1`.
 
+`-m8` is compared with [LZ4](https://github.com/lz4/lz4) 1.10 at `-1`
+(Ryzen 9 9955HX3D, 16 cores, AVX2, warm cache):
+
+rust.tar is generated from `rustc 1.100.0` Windows x64 installation directory
+by `tar cf rust.tar /d/Rust`.
+
+| rust.tar (single file)   |     1,756,876,800 |        |        |
+|:-------------------------|------------------:|-------:|-------:|
+| lz4 -1 -T1               |       488,033,666 | 27.78% | 1.40 s |
+| lz4 -1 -T4               |                   |        | 0.64 s |
+| lz4 -1 -T16              |                   |        | 0.65 s |
+| lz4 -2 -T1               |       440,383,411 | 25.07% | 3.02 s |
+| lz4 -2 -T16              |                   |        | 1.51 s |
+| lz4 -3 -T1               |       396,692,579 | 22.58% | 7.93 s |
+| lz4 -3 -T16              |                   |        | 1.48 s |
+| aint -m8 -j1             |       426,711,464 | 24.29% | 2.27 s |
+| aint -m8 -j4             |                   |        | 0.69 s |
+| aint -m8 -j16            |                   |        | 0.41 s |
+| aint -m3 -j1             |       366,837,885 | 20.88% | 8.80 s |
+| aint -m3 -j16            |                   |        | 0.93 s |
+
+
+`-m8` output is about 12.5% smaller than LZ4's and beats it with enough
+threads. In single-threaded mode the parse alone runs close to LZ4's speed,
+but the extra Huffman stage that the AIN format requires (two passes over
+every block) keeps it about 1.6x slower.
+
 ## Known Issues
 
 * Creating multi-volume archives with `-fN` is 20%–30% slower than creating
@@ -306,9 +340,10 @@ switches:
   -f<n>[K|M] | -fa   fragment size (plain number or K = KB, M = MB;
                      archives larger than it are split into
                      <name>.AIN, .001 ... .NNN volumes; a = no limit)
-  -m1..-m4 | -m9     compression method (m1 = slow/best search, m2 =
-                     normal, m3 = fast, m4 = stored, m9 = deeper m1
-                     optimal-parse search; default -m2)
+  -m1..-m4 | -m8 | -m9  compression method (m1 = slow/best search, m2 =
+                     normal, m3 = fast, m4 = stored, m8 = fastest
+                     (LZ4-style greedy parse, method-3 format), m9 =
+                     deeper m1 optimal-parse search; default -m2)
   -o<dir>            output dir: a/u = where the archive is written,
                      x = where files are extracted
   -r                 Recurse into subdirectories (a, u)
@@ -371,7 +406,7 @@ switches:
 * On `l / s / v / t / x / d / u`, trailing wildcards filter members; a
   pattern without path separators matches the member's base name or any
   directory component (`sub` matches `x\sub\file`; `*.log` matches at any level).
-* `-m1/-m2/-m3` compress all files as **one solid stream** (one per volume
+* `-m1/-m2/-m3/-m8/-m9` compress all files as **one solid stream** (one per volume
   when using `-f`); the method
   sets the encoder's search effort: `m1` = deepest chain (smallest
   archives), `m2` = normal, `m3` = shallow greedy (fastest, looser).
@@ -497,6 +532,4 @@ Makefile.gcc    MinGW / Linux / Intel macOS GCC or Clang build
 
 ## Future
 
-* Big-endian targets and x86 CPUs without AVX2 are not supported.
-* The CLI build scripts target 64-bit platforms; the WCX project also builds
-  a 32-bit x86 plugin.
+* a library `libain3` which works like liblz4 will be available soon.

@@ -48,7 +48,8 @@ static void load_settings(void)
     settings.method = GetPrivateProfileIntA("AIN", "Method", 2, ini_path);
     settings.volume_kib = GetPrivateProfileIntA("AIN", "VolumeKiB", 0, ini_path);
     settings.threads = GetPrivateProfileIntA("AIN", "Threads", 0, ini_path);
-    if (settings.method < 1 || (settings.method > 4 && settings.method != 9))
+    if (settings.method < 1 ||
+        (settings.method > 4 && settings.method != 8 && settings.method != 9))
         settings.method = 2;
     if (settings.volume_kib > 16383)
         settings.volume_kib = 0;
@@ -86,6 +87,10 @@ static int save_settings(const WcxSettings *value)
     return WritePrivateProfileStringA("AIN", "RequirePassword", NULL, ini_path);
 }
 
+/* method for each combo box entry, in display order */
+static const int dialog_methods[] = { 1, 2, 3, 4, 8, 9 };
+#define METHOD_COUNT ((int)(sizeof dialog_methods / sizeof dialog_methods[0]))
+
 static INT_PTR CALLBACK config_dialog(HWND dialog, UINT msg, WPARAM wp, LPARAM lp)
 {
     WcxSettings *value = (WcxSettings *)GetWindowLongPtr(dialog, DWLP_USER);
@@ -97,9 +102,16 @@ static INT_PTR CALLBACK config_dialog(HWND dialog, UINT msg, WPARAM wp, LPARAM l
         SendDlgItemMessageA(dialog, IDC_METHOD, CB_ADDSTRING, 0, (LPARAM)"3 - Fast");
         SendDlgItemMessageA(dialog, IDC_METHOD, CB_ADDSTRING, 0, (LPARAM)"4 - Store (uncompressed)");
         SendDlgItemMessageA(dialog, IDC_METHOD, CB_ADDSTRING, 0,
+                            (LPARAM)"8 - Fastest (LZ4-like speed)");
+        SendDlgItemMessageA(dialog, IDC_METHOD, CB_ADDSTRING, 0,
                             (LPARAM)"9 - Ultra (slowest)");
-        SendDlgItemMessage(dialog, IDC_METHOD, CB_SETCURSEL,
-                           value->method == 9 ? 4 : value->method - 1, 0);
+        {
+            int i;
+            for (i = 0; i < METHOD_COUNT && dialog_methods[i] != value->method; i++)
+                ;
+            SendDlgItemMessage(dialog, IDC_METHOD, CB_SETCURSEL,
+                               i < METHOD_COUNT ? i : 1, 0);
+        }
         SetDlgItemInt(dialog, IDC_VOLUME, value->volume_kib, FALSE);
         SetDlgItemInt(dialog, IDC_THREADS, value->threads, FALSE);
         if (!center_dialog(dialog))
@@ -112,13 +124,14 @@ static INT_PTR CALLBACK config_dialog(HWND dialog, UINT msg, WPARAM wp, LPARAM l
         unsigned volume = GetDlgItemInt(dialog, IDC_VOLUME, &valid_volume, FALSE);
         unsigned threads = GetDlgItemInt(dialog, IDC_THREADS, &valid_threads, FALSE);
         int selection = (int)SendDlgItemMessage(dialog, IDC_METHOD, CB_GETCURSEL, 0, 0);
-        int method = selection == 4 ? 9 : selection + 1;
+        int method;
         if (!valid_volume || volume > 16383 || !valid_threads || threads > 256 ||
-            selection < 0 || selection > 4) {
+            selection < 0 || selection >= METHOD_COUNT) {
             MessageBoxA(dialog, "Choose a method, a volume size of 0..16383 KiB, and 0..256 threads.",
                         "Invalid AIN settings", MB_OK | MB_ICONERROR);
             return TRUE;
         }
+        method = dialog_methods[selection];
         value->method = method;
         value->volume_kib = volume;
         value->threads = threads;
