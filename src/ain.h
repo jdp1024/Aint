@@ -61,7 +61,8 @@ typedef struct {
 
 void ain_buf_init(AinBuf *b);
 void ain_buf_free(AinBuf *b);
-int  ain_buf_reserve(AinBuf *b, size_t extra);   /* ensure len+extra <= cap */
+/* Ensure len + extra <= cap; return -1 on overflow or allocation failure. */
+int  ain_buf_reserve(AinBuf *b, size_t extra);
 int  ain_buf_put(AinBuf *b, const void *d, size_t n);
 int  ain_buf_putc(AinBuf *b, int c);
 
@@ -70,7 +71,7 @@ int  ain_buf_putc(AinBuf *b, int c);
 /* Decode one AIN codec stream in[0..inlen) (e.g. an index or a solid span).
  * Returns 0 on success; appends decoded bytes to *out. */
 int ain_decode_stream(const uint8_t *in, size_t inlen, AinBuf *out);
-/* Verify a complete stream while retaining only its sliding history.
+/* Verify a complete stream and its match distances without materializing output.
  * On success, store the decoded byte count in *decoded_size. */
 int ain_test_stream(const uint8_t *in, size_t inlen, size_t *decoded_size);
 /* Decode an original AIN volume's possibly truncated data stream up to the
