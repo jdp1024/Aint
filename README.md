@@ -90,8 +90,11 @@ C version. See the Performance section.
 * Faster compression through inlined match comparisons, combined token bit
   writes, and bulk assembly of parallel blocks without padding.
 
-* Faster decompression and verification: adaptive 8/10-bit Huffman lookups and
-specialized repeated-byte matches.
+* Faster decompression and verification: adaptive 8/12-bit Huffman lookups,
+specialized repeated-byte matches, early removal of unreachable prehistory, and
+AVX2 checksums for inputs as small as 32 bytes.
+The `t` command also reuses a bounded output history instead of retaining the
+entire decoded stream.
 
 * Multithreading to greatly speed up compression; see `-jN`. It scales quite
 well thanks to its advanced architectural design.

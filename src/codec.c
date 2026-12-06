@@ -164,7 +164,7 @@ static AIN_FORCEINLINE uint32_t br_read(BitReader *br, int n)
 
 /* ================= tree builder (based on 04a0+05c0+0555) ================ */
 
-#define TREE_LOOKUP_BITS 10
+#define TREE_LOOKUP_BITS 12
 
 typedef struct {
     uint16_t lookup[1 << TREE_LOOKUP_BITS]; /* 0 = empty */
@@ -574,12 +574,13 @@ static void report_block(FILE *out, size_t number, const DecodeBlock *b,
 
 /* Specialize the token loop for reporting and sized/unsized callers. */
 static AIN_FORCEINLINE int decode_stream(const uint8_t *in, size_t inlen, AinBuf *out,
-                         FILE *report, size_t expected)
+                         FILE *report, size_t expected, size_t *decoded_size)
 {
     BitReader br;
     int lensA[AIN_SYMS_A], lensB[AIN_SYMS_B];
     Tree tA, tB;
-    size_t base;
+    size_t base, pre = AIN_PRE;
+    size_t discarded = 0;
     size_t budget;
     uint8_t *op;                         /* out->p cached; refreshed on growth */
     size_t len, cap;
@@ -610,7 +611,7 @@ static AIN_FORCEINLINE int decode_stream(const uint8_t *in, size_t inlen, AinBuf
         if (report) {
             memset(&block, 0, sizeof block);
             block.start = br_bitpos(&br);
-            block.output_start = len - base - AIN_PRE;
+            block.output_start = len - base - pre;
             blocks++;
         }
         if (load_tree(&br, AIN_SYMS_A, lensA) ||
@@ -628,8 +629,25 @@ static AIN_FORCEINLINE int decode_stream(const uint8_t *in, size_t inlen, AinBuf
         for (;;) {
             int sym, k, dist, length, extra;
             size_t token_start = report ? br_bitpos(&br) : 0;
+            if (pre && len - base - pre >= AIN_WINDOW) {
+                /* The zero prehistory is no longer reachable by a match. */
+                memmove(op + base, op + base + pre, len - base - pre);
+                len -= pre;
+                pre = 0;
+            }
+            if (decoded_size && !pre && len - base >= 4 * AIN_WINDOW) {
+                /* Retain the entire match window and reuse the older space. */
+                size_t drop = len - base - AIN_WINDOW;
+                if (discarded > SIZE_MAX - drop) {
+                    out->len = base;
+                    return -19;
+                }
+                memmove(op + base, op + len - AIN_WINDOW, AIN_WINDOW);
+                len -= drop;
+                discarded += drop;
+            }
             if (expected != SIZE_MAX) {
-                size_t produced = len - base - AIN_PRE;
+                size_t produced = len - base - pre;
                 if (produced == expected)
                     goto done;
                 if (produced > expected) {
@@ -673,7 +691,7 @@ static AIN_FORCEINLINE int decode_stream(const uint8_t *in, size_t inlen, AinBuf
                             (br_bitpos(&br) / 8 == inlen && br_bitpos(&br) % 8))
                             return -18;
                         report_block(report, blocks, &block, br_bitpos(&br),
-                                     len - base - AIN_PRE, eof, lensA, lensB);
+                                     len - base - pre, eof, lensA, lensB);
                     }
                     if (eof)
                         goto done;
@@ -690,7 +708,7 @@ static AIN_FORCEINLINE int decode_stream(const uint8_t *in, size_t inlen, AinBuf
             }
             lz_copy(op + len, (size_t)dist, length);
             len += (size_t)length;
-            if (expected != SIZE_MAX && len - base - AIN_PRE > expected) {
+            if (expected != SIZE_MAX && len - base - pre > expected) {
                 out->len = base;
                 return -19;
             }
@@ -708,8 +726,20 @@ static AIN_FORCEINLINE int decode_stream(const uint8_t *in, size_t inlen, AinBuf
         }
     }
 done:
-    len -= AIN_PRE;
-    memmove(op + base, op + base + AIN_PRE, len - base);
+    len -= pre;
+    if (decoded_size) {
+        if (discarded > SIZE_MAX - (len - base)) {
+            out->len = base;
+            return -19;
+        }
+        *decoded_size = discarded + len - base;
+        if (pre)
+            memmove(op + base, op + base + pre, len - base);
+        out->len = len;
+        return 0;
+    }
+    if (pre)
+        memmove(op + base, op + base + pre, len - base);
     out->len = len;
     if (report) {
         size_t used = br_bitpos(&br);
@@ -731,19 +761,32 @@ done:
 
 int ain_decode_stream(const uint8_t *in, size_t inlen, AinBuf *out)
 {
-    return decode_stream(in, inlen, out, NULL, SIZE_MAX);
+    return decode_stream(in, inlen, out, NULL, SIZE_MAX, NULL);
+}
+
+int ain_test_stream(const uint8_t *in, size_t inlen, size_t *decoded_size)
+{
+    AinBuf history;
+    size_t produced;
+    int rc;
+    ain_buf_init(&history);
+    rc = decode_stream(in, inlen, &history, NULL, SIZE_MAX, &produced);
+    ain_buf_free(&history);
+    if (!rc)
+        *decoded_size = produced;
+    return rc;
 }
 
 int ain_decode_stream_sized(const uint8_t *in, size_t inlen, AinBuf *out,
                             size_t decoded_size)
 {
-    return decode_stream(in, inlen, out, NULL, decoded_size);
+    return decode_stream(in, inlen, out, NULL, decoded_size, NULL);
 }
 
 int ain_analyze_stream(const uint8_t *in, size_t inlen, AinBuf *out, FILE *report)
 {
     size_t base = out->len;
-    int rc = decode_stream(in, inlen, out, report, SIZE_MAX);
+    int rc = decode_stream(in, inlen, out, report, SIZE_MAX, NULL);
     if (rc) {
         out->len = base;
         fprintf(report, "  ERROR: invalid codec stream (%d)\n", rc);

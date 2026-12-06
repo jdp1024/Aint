@@ -70,6 +70,9 @@ int  ain_buf_putc(AinBuf *b, int c);
 /* Decode one AIN codec stream in[0..inlen) (e.g. an index or a solid span).
  * Returns 0 on success; appends decoded bytes to *out. */
 int ain_decode_stream(const uint8_t *in, size_t inlen, AinBuf *out);
+/* Verify a complete stream while retaining only its sliding history.
+ * On success, store the decoded byte count in *decoded_size. */
+int ain_test_stream(const uint8_t *in, size_t inlen, size_t *decoded_size);
 /* Decode an original AIN volume's possibly truncated data stream up to the
  * exact decoded byte count recorded in its volume-local index. */
 int ain_decode_stream_sized(const uint8_t *in, size_t inlen, AinBuf *out,
@@ -103,10 +106,9 @@ int ain_encode_stream(const uint8_t *in, size_t inlen, AinBuf *out, int speed);
 typedef struct AinEncS AinEncS;
 AinEncS *ain_enc_open(AinBuf *out, int speed, size_t chunk);
 /* Parallel streaming encoder. threads: 1 = serial, 2..256 = explicit pool,
- * 0 = automatic (up to 256, with a 256 MiB estimated worker-scratch budget).
+ * 0 = automatic (up to 256, with a 256 MiB estimated worker-memory budget).
  * The legacy open above remains serial. Pools start at the first full block.
- * The bounded queue also buffers inputs and completed blocks; output is
- * byte-identical to serial.
+ * Memory scales with threads * chunk; output is byte-identical to serial.
  * feed may defer output until later calls; finish drains all outstanding jobs.
  * Only the calling thread may access out; free joins any outstanding workers.
  * Calls on a single encoder must not overlap. Failures are returned, not

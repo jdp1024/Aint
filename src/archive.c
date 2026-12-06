@@ -215,7 +215,7 @@ static uint16_t sum16(const uint8_t *p, size_t n)
         s = (uint32_t)(vgetq_lane_u64(a, 0) + vgetq_lane_u64(a, 1));
     }
 #elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
-    if (n >= 128) {
+    if (n >= 32) {
         /* Independent byte sums; only the low 16 bits survive reduction. */
         __m256i zero = _mm256_setzero_si256();
         __m256i a = zero, b = zero, c = zero, d = zero;
@@ -1178,7 +1178,8 @@ static int write_output(const char *path, const uint8_t *data, size_t n,
 
 typedef int (*FileVisitor)(AinArchive *a, AinRec *r, const uint8_t *data, size_t n, void *ctx);
 
-static int visit_files(AinArchive *a, FileVisitor cb, void *ctx, int with_data)
+static int visit_files(AinArchive *a, FileVisitor cb, void *ctx, int with_data,
+                       int test_only)
 {
     int i = 0, rc = 0;
     AinBuf scratch, span;
@@ -1196,6 +1197,9 @@ static int visit_files(AinArchive *a, FileVisitor cb, void *ctx, int with_data)
                 if (a->method == AIN_M_STORE) {
                     d = a->img + r->off;
                     n = r->comp;
+                } else if (test_only) {
+                    rc = ain_test_stream(a->img + r->off, r->comp, &n);
+                    if (rc) { rc = -(100 + i); goto out; }
                 } else {
                     rc = ain_decode_stream(a->img + r->off, r->comp, &scratch);
                     if (rc) { rc = -(100 + i); goto out; }
@@ -1233,6 +1237,11 @@ static int visit_files(AinArchive *a, FileVisitor cb, void *ctx, int with_data)
                 if (a->method == AIN_M_STORE) {
                     if (comp != total_orig) { rc = -(200 + i); goto out; }
                     blob = a->img + r->off;
+                } else if (test_only) {
+                    size_t decoded_size;
+                    rc = ain_test_stream(a->img + r->off, comp, &decoded_size);
+                    if (rc) { rc = -(100 + i); goto out; }
+                    if (decoded_size != total_orig) { rc = -(200 + i); goto out; }
                 } else {
                     rc = ain_decode_stream(a->img + r->off, comp, &span);
                     if (rc) { rc = -(100 + i); goto out; }
@@ -1241,7 +1250,7 @@ static int visit_files(AinArchive *a, FileVisitor cb, void *ctx, int with_data)
                 }
                 for (k = i; k <= j; k++) {
                     AinRec *m = &a->recs[k];
-                    rc = cb(a, m, blob + pos, m->orig, ctx);
+                    rc = cb(a, m, test_only ? NULL : blob + pos, m->orig, ctx);
                     if (rc) goto out;
                     pos += m->orig;
                 }
@@ -1682,7 +1691,7 @@ int ain_extract(AinArchive *a, const char *dest, const char **pats, int npats,
         if (any_match(pats, npats, a->recs[i].name))
             total += a->recs[i].orig;
     ain_progress_begin(&ec.progress, "Extracting", total);
-    rc = visit_files(a, extract_cb, &ec, 1);
+    rc = visit_files(a, extract_cb, &ec, 1, 0);
     if (rc < 0)
         fprintf(stderr, "error: archive corrupted (code %d)\n", rc);
     else if (rc == 2)
@@ -1743,7 +1752,7 @@ int ain_test(AinArchive *a, const char **pats, int npats)
     tc.pats = pats;
     tc.npats = npats;
     tc.nverified = 0;
-    rc = visit_files(a, test_cb, &tc, 1);
+    rc = visit_files(a, test_cb, &tc, 1, 1);
     if (rc) {
         fprintf(stderr, "error: integrity check FAILED (code %d)\n", rc);
         return rc;
@@ -3090,7 +3099,7 @@ int ain_load_entries(AinArchive *a, AinEnt **out, int *nout)
     if (a->garbled && !a->gseed_ok)
         return -20;
     memset(&lc, 0, sizeof lc);
-    rc = visit_files(a, load_cb, &lc, 1);
+    rc = visit_files(a, load_cb, &lc, 1, 0);
     if (rc) {
         ain_free_entries(lc.arr, lc.n);
         return rc;
