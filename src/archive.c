@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <errno.h>
 #include <stdarg.h>
 #if defined(__aarch64__) || defined(_M_ARM64)
 #ifdef _MSC_VER
@@ -244,6 +245,11 @@ static uint16_t sum16(const uint8_t *p, size_t n)
     return (uint16_t)(s & 0xFFFF);
 }
 
+uint16_t ain_checksum(const uint8_t *data, size_t size)
+{
+    return sum16(data, size);
+}
+
 /* Fixed-size memcpy permits unaligned fields without aliasing violations. */
 static AIN_FORCEINLINE uint32_t get32(const uint8_t *p)
 {
@@ -274,6 +280,24 @@ static int ain_parse_common(AinArchive *a)
     a->idxoff = get32(a->img + 14);
     if (a->idxoff >= a->n || a->method < 1 || a->method > 4)
         return -5;
+    return 0;
+}
+
+int ain_open_image(AinArchive *a, uint8_t *image, size_t size)
+{
+    int rc;
+    memset(a, 0, sizeof *a);
+    ain_buf_init(&a->idx);
+    if (!image || size < AIN_HDR_SIZE || image[0] != AIN_MAGIC)
+        return -1;
+    a->img = image;
+    a->n = size;
+    a->nvols = 1;
+    rc = ain_parse_common(a);
+    if (rc) {
+        a->img = NULL;
+        return rc;
+    }
     return 0;
 }
 
@@ -490,6 +514,7 @@ static int ain_load_index_single(AinArchive *a)
         a->recs[i].orig = get32(r + 5);
         a->recs[i].comp = get32(r + 9);
         a->recs[i].off = get32(r + 13);
+        a->recs[i].fragment_offset = get32(r + 17);
         a->recs[i].f22 = get32(r + 22);
         a->recs[i].chk = get16(r + 27);
         a->recs[i].name = name;
@@ -1028,6 +1053,11 @@ int ain_load_index(AinArchive *a)
         if (rc)
             return rc;
     }
+    return ain_load_index_single(a);
+}
+
+int ain_load_index_image(AinArchive *a)
+{
     return ain_load_index_single(a);
 }
 
@@ -1768,7 +1798,8 @@ static int write_indexed_volumes(const char *archpath, int method,
                                  const uint32_t *sizes, int n,
                                  unsigned long long frag, int speed,
                                  const char *pw, unsigned threads,
-                                 AinProgress *progress);
+                                 AinProgress *progress, int report,
+                                 int overwrite);
 
 int ain_write(const char *archpath, int method, const AinEnt *ents, int n,
               unsigned long long frag, int speed, const char *pw)
@@ -1776,11 +1807,13 @@ int ain_write(const char *archpath, int method, const AinEnt *ents, int n,
     return ain_write_mt(archpath, method, ents, n, frag, speed, pw, 1);
 }
 
-int ain_write_mt(const char *archpath, int method, const AinEnt *ents, int n,
-                 unsigned long long frag, int speed, const char *pw,
-                 unsigned threads)
+static int ain_write_mt_impl(const char *archpath, int method, const AinEnt *ents,
+                             int n, unsigned long long frag, int speed,
+                             const char *pw, unsigned threads, int report,
+                             int overwrite)
 {
     FILE *f;
+    static const uint8_t empty = 0;
     AinBuf data, idx, recs;
     uint32_t *offs;
     int i, rc = 0, g_on = 0, m9 = method == 9, m8 = method == 8;
@@ -1800,7 +1833,7 @@ int ain_write_mt(const char *archpath, int method, const AinEnt *ents, int n,
         return -1;
     if (frag && n)
         return write_indexed_volumes(archpath, method, ents, NULL, NULL, n, frag,
-                                     speed, pw, threads, NULL);
+                                     speed, pw, threads, NULL, report, overwrite);
 
     ain_buf_init(&data);
     ain_buf_init(&idx);
@@ -1813,7 +1846,7 @@ int ain_write_mt(const char *archpath, int method, const AinEnt *ents, int n,
     for (i = 0; i < n; i++) {
         if (ents[i].n > UINT32_MAX - AIN_HDR_SIZE ||
             data.len > UINT32_MAX - AIN_HDR_SIZE - ents[i].n) {
-            fprintf(stderr, "error: archive data exceeds the 32-bit format limit\n");
+            if (report) fprintf(stderr, "error: archive data exceeds the 32-bit format limit\n");
             rc = -5;
             goto out;
         }
@@ -1829,7 +1862,7 @@ int ain_write_mt(const char *archpath, int method, const AinEnt *ents, int n,
         AinBuf raw = data;
         ain_buf_init(&data);
         if (threads == 1) {
-            rc = ain_encode_stream(raw.p, raw.len, &data, speed);
+            rc = ain_encode_stream(raw.len ? raw.p : &empty, raw.len, &data, speed);
         } else {
             AinEncS *encoder = ain_enc_open_mt(&data, speed,
                 speed <= 2 || speed == 9 ? 65536 : 2097152, threads);
@@ -1840,13 +1873,13 @@ int ain_write_mt(const char *archpath, int method, const AinEnt *ents, int n,
         }
         ain_buf_free(&raw);
         if (rc) {
-            fprintf(stderr, "error: encoding failed (%d)\n", rc);
+            if (report) fprintf(stderr, "error: encoding failed (%d)\n", rc);
             rc = -7;
             goto out;
         }
     }
     if (data.len > UINT32_MAX - AIN_HDR_SIZE) {
-        fprintf(stderr, "error: encoded archive exceeds the 32-bit format limit\n");
+        if (report) fprintf(stderr, "error: encoded archive exceeds the 32-bit format limit\n");
         rc = -5;
         goto out;
     }
@@ -1875,7 +1908,7 @@ int ain_write_mt(const char *archpath, int method, const AinEnt *ents, int n,
             f22 = AIN_F_STANDALONE;
             comp = osz;
             off = AIN_HDR_SIZE + offs[i];
-            chk = sum16(data.p + offs[i], ents[i].n);
+            chk = sum16(data.p ? data.p + offs[i] : NULL, ents[i].n);
         } else if (n == 1) {
             f22 = AIN_F_STANDALONE;
             comp = (uint32_t)data.len;
@@ -1905,14 +1938,15 @@ int ain_write_mt(const char *archpath, int method, const AinEnt *ents, int n,
             ain_buf_putc(&recs, 0)) { rc = -5; goto out; }
     }
 
-    rc = ain_encode_stream(recs.p, recs.len, &idx, speed > 2 ? 2 : speed);
+    rc = ain_encode_stream(recs.len ? recs.p : &empty, recs.len, &idx,
+                           speed > 2 ? 2 : speed);
     if (rc) {
-        fprintf(stderr, "error: index encoding failed (%d)\n", rc);
+        if (report) fprintf(stderr, "error: index encoding failed (%d)\n", rc);
         rc = -8;
         goto out;
     }
     if (idx.len > UINT32_MAX - AIN_HDR_SIZE - data.len) {
-        fprintf(stderr, "error: archive index exceeds the 32-bit format limit\n");
+        if (report) fprintf(stderr, "error: archive index exceeds the 32-bit format limit\n");
         rc = -5;
         goto out;
     }
@@ -1940,9 +1974,9 @@ int ain_write_mt(const char *archpath, int method, const AinEnt *ents, int n,
         memcpy(h + 22, &hc, 2);
     }
 
-    f = fopen(archpath, "wb");
+    f = fopen(archpath, overwrite ? "wb" : "wbx");
     if (!f) {
-        fprintf(stderr, "error: cannot create %s\n", archpath);
+        if (report) fprintf(stderr, "error: cannot create %s\n", archpath);
         rc = -9;
         goto out;
     }
@@ -1957,20 +1991,20 @@ int ain_write_mt(const char *archpath, int method, const AinEnt *ents, int n,
             (idx.len && ain_buf_put(&img, idx.p, idx.len))) {
             ain_buf_free(&img);
             fclose(f);
-            rc = -10;
+            rc = report ? -10 : -2;
             goto out;
         }
 
         {
             if (fwrite(img.p, 1, img.len, f) != img.len) {
-                fprintf(stderr, "error: cannot write %s\n", archpath);
+                if (report) fprintf(stderr, "error: cannot write %s\n", archpath);
                 fclose(f);
                 ain_buf_free(&img);
                 rc = -10;
                 goto out;
             }
             if (fclose(f)) {
-                fprintf(stderr, "error: cannot close %s\n", archpath);
+                if (report) fprintf(stderr, "error: cannot close %s\n", archpath);
                 ain_buf_free(&img);
                 rc = -10;
                 goto out;
@@ -1985,6 +2019,22 @@ out:
     ain_buf_free(&idx);
     ain_buf_free(&recs);
     return rc;
+}
+
+int ain_write_mt(const char *archpath, int method, const AinEnt *ents, int n,
+                 unsigned long long frag, int speed, const char *pw,
+                 unsigned threads)
+{
+    return ain_write_mt_impl(archpath, method, ents, n, frag, speed, pw,
+                             threads, 1, 1);
+}
+
+int ain_write_mt_library(const char *archpath, int method, const AinEnt *ents,
+                         int n, unsigned long long frag, int speed,
+                         const char *pw, unsigned threads, int overwrite)
+{
+    return ain_write_mt_impl(archpath, method, ents, n, frag, speed, pw, threads,
+                             0, overwrite);
 }
 
 /* ---------------- create from disk file names (streaming) ----------------
@@ -2192,7 +2242,8 @@ static int put_rec(AinBuf *recs, uint8_t attr, uint32_t ts, uint32_t orig,
 
 static int write_indexed_volume(const char *path, int method, unsigned volume,
                                  int more, unsigned count, const AinBuf *data,
-                                 const AinBuf *idx, const char *pw)
+                                 const AinBuf *idx, const char *pw, int report,
+                                 int overwrite)
 {
     uint8_t h[AIN_HDR_SIZE] = { 0 };
     uint16_t checksum;
@@ -2219,9 +2270,9 @@ static int write_indexed_volume(const char *path, int method, unsigned volume,
     checksum = (uint16_t)(sum16(h, 22) ^ AIN_HDRXOR);
     h[22] = (uint8_t)checksum;
     h[23] = (uint8_t)(checksum >> 8);
-    f = fopen(path, "wb");
+    f = fopen(path, overwrite ? "wb" : "wbx");
     if (!f) {
-        fprintf(stderr, "error: cannot create %s: %s\n", path, strerror(errno));
+        if (report) fprintf(stderr, "error: cannot create %s: %s\n", path, strerror(errno));
         return -1;
     }
     failed = fwrite(h, 1, sizeof h, f) != sizeof h ||
@@ -2230,10 +2281,10 @@ static int write_indexed_volume(const char *path, int method, unsigned volume,
     if (fclose(f))
         failed = 1;
     if (failed) {
-        fprintf(stderr, "error: cannot write volume %s\n", path);
+        if (report) fprintf(stderr, "error: cannot write volume %s\n", path);
         return -1;
     }
-    ain_status(1, "Writing volume %s\n", path);
+    if (report) ain_status(1, "Writing volume %s\n", path);
     return 0;
 }
 
@@ -2251,7 +2302,8 @@ typedef struct {
     FILE *file;
 } VolumeInput;
 
-static int read_volume_input(VolumeInput *input, uint8_t *out, size_t bytes)
+static int read_volume_input(VolumeInput *input, uint8_t *out, size_t bytes,
+                             int report)
 {
     while (input->next < input->count) {
         const VolumeMember *member = &input->members[input->next];
@@ -2267,12 +2319,12 @@ static int read_volume_input(VolumeInput *input, uint8_t *out, size_t bytes)
             if (!input->file) {
                 input->file = fopen(member->name, "rb");
                 if (!input->file) {
-                    fprintf(stderr, "error: cannot open %s\n", member->name);
+                    if (report) fprintf(stderr, "error: cannot open %s\n", member->name);
                     return -1;
                 }
             }
             if (fread(out, 1, take, input->file) != take) {
-                fprintf(stderr, "error: cannot read %s\n", member->name);
+                if (report) fprintf(stderr, "error: cannot read %s\n", member->name);
                 return -1;
             }
         }
@@ -2287,8 +2339,8 @@ static int read_volume_input(VolumeInput *input, uint8_t *out, size_t bytes)
                     failed = 1;
                 input->file = NULL;
                 if (failed) {
-                    fprintf(stderr, "error: file changed or cannot be closed: %s\n",
-                            member->name);
+                    if (report) fprintf(stderr, "error: file changed or cannot be closed: %s\n",
+                                        member->name);
                     return -1;
                 }
             }
@@ -2297,7 +2349,7 @@ static int read_volume_input(VolumeInput *input, uint8_t *out, size_t bytes)
         }
     }
     if (bytes) {
-        fprintf(stderr, "error: incomplete volume input\n");
+        if (report) fprintf(stderr, "error: incomplete volume input\n");
         return -1;
     }
     return 0;
@@ -2307,7 +2359,7 @@ static int make_volume_index(const VolumeMember *members, int n,
                               int first, uint32_t offset, size_t bytes,
                               const AinBuf *data, AinBuf *recs, AinBuf *idx,
                               int speed, unsigned limit, unsigned *count,
-                              int *next, uint32_t *next_offset)
+                              int *next, uint32_t *next_offset, int report)
 {
     size_t last = 0;
     unsigned records = 0;
@@ -2325,7 +2377,7 @@ static int make_volume_index(const VolumeMember *members, int n,
                     (records ? 0 : AIN_F_SPAN_START) |
                     (take < member->size - offset ? AIN_F_MORE_FRAGMENTS : 0),
                     0, member->name)) {
-            fprintf(stderr, "error: cannot allocate volume index\n");
+            if (report) fprintf(stderr, "error: cannot allocate volume index\n");
             return -1;
         }
         put32(recs->p + last + 17, offset);
@@ -2338,7 +2390,7 @@ static int make_volume_index(const VolumeMember *members, int n,
         }
     }
     if (bytes) {
-        fprintf(stderr, "error: invalid volume member range\n");
+        if (report) fprintf(stderr, "error: invalid volume member range\n");
         return -1;
     }
     if (!records) {
@@ -2355,7 +2407,7 @@ static int make_volume_index(const VolumeMember *members, int n,
         recs->p[last + 28] = (uint8_t)(checksum >> 8);
     }
     if (ain_encode_stream(recs->p, recs->len, idx, speed > 2 ? 2 : speed)) {
-        fprintf(stderr, "error: volume index encoding failed\n");
+        if (report) fprintf(stderr, "error: volume index encoding failed\n");
         return -1;
     }
     *count = records;
@@ -2369,7 +2421,8 @@ static int write_indexed_volumes(const char *archpath, int method,
                                  const uint32_t *sizes, int n,
                                  unsigned long long frag, int speed,
                                  const char *pw, unsigned threads,
-                                 AinProgress *progress)
+                                 AinProgress *progress, int report,
+                                 int overwrite)
 {
     char base[1024], path[1100];
     AinBuf data, recs, idx, encoded, trial_idx, trial_input, cache;
@@ -2384,11 +2437,11 @@ static int write_indexed_volumes(const char *archpath, int method,
     int garbled = pw && *pw;
 
     if (frag < 32 || frag > 0xFFFFFFul) {
-        fprintf(stderr, "error: volume size is outside the supported range\n");
+        if (report) fprintf(stderr, "error: volume size is outside the supported range\n");
         return -1;
     }
     if (strlen(archpath) >= sizeof base) {
-        fprintf(stderr, "error: archive path is too long: %s\n", archpath);
+        if (report) fprintf(stderr, "error: archive path is too long: %s\n", archpath);
         return -1;
     }
     capacity = (size_t)frag - AIN_HDR_SIZE;
@@ -2414,7 +2467,8 @@ static int write_indexed_volumes(const char *archpath, int method,
     ain_buf_init(&cache);
     members = (VolumeMember *)calloc((size_t)n, sizeof *members);
     if (!members) {
-        fprintf(stderr, "error: cannot allocate volume input buffer\n");
+        if (report) fprintf(stderr, "error: cannot allocate volume input buffer\n");
+        if (!report) rc = -2;
         goto done;
     }
     if (ain_buf_reserve(&trial_input, 1))
@@ -2430,13 +2484,13 @@ static int write_indexed_volumes(const char *archpath, int method,
             member->attr = ain_fs_dosattr(member->name, &isdir);
             member->ts = ain_fs_dostime(member->name);
             if (isdir) {
-                fprintf(stderr, "error: cannot open %s\n", member->name);
+                if (report) fprintf(stderr, "error: cannot open %s\n", member->name);
                 goto done;
             }
         } else {
             if (ents[i].n > UINT32_MAX) {
-                fprintf(stderr, "error: member exceeds AIN size limit: %s\n",
-                        member->name);
+                if (report) fprintf(stderr, "error: member exceeds AIN size limit: %s\n",
+                                    member->name);
                 goto done;
             }
             member->size = (uint32_t)ents[i].n;
@@ -2471,11 +2525,11 @@ static int write_indexed_volumes(const char *archpath, int method,
                 if (ain_buf_reserve(&trial_input, available - buffered))
                     goto memory_error;
                 if (read_volume_input(&input, trial_input.p + trial_input.len,
-                                      available - buffered))
+                                      available - buffered, report))
                     goto done;
                 trial_input.len += available - buffered;
                 buffered = available;
-            } else if (read_volume_input(&input, trial_input.p + trial_input.len, 0))
+            } else if (read_volume_input(&input, trial_input.p + trial_input.len, 0, report))
                 goto done;
             if (method != AIN_M_STORE && !encoder) {
                 cache.len = 0;
@@ -2505,7 +2559,7 @@ retry:
                 if (!final_trial && budget &&
                     ain_enc_prefix_blocks(encoder, trial_input.p,
                         candidate, budget, &block_used, &encoded)) {
-                    fprintf(stderr, "error: volume block encoding failed\n");
+                    if (report) fprintf(stderr, "error: volume block encoding failed\n");
                     goto done;
                 }
                 if (!final_trial && block_used > accepted &&
@@ -2518,7 +2572,7 @@ retry:
                 } else {
                     if (ain_enc_prefix(encoder, trial_input.p, accepted + take,
                                        &encoded)) {
-                        fprintf(stderr, "error: volume data encoding failed\n");
+                        if (report) fprintf(stderr, "error: volume data encoding failed\n");
                         goto done;
                     }
                 }
@@ -2527,7 +2581,7 @@ retry:
                 ain_garble_xor(seed, encoded.p, encoded.len);
             if (make_volume_index(members, n, first, offset, accepted + take,
                                   &encoded, &recs, &trial_idx, speed, record_limit,
-                                  &trial_count, &trial_next, &trial_offset))
+                                  &trial_count, &trial_next, &trial_offset, report))
                 goto done;
             {
                 size_t used = encoded.len + trial_idx.len;
@@ -2576,8 +2630,8 @@ retry:
             if (count) {
                 goto close_volume;
             } else {
-                fprintf(stderr, "error: member and index do not fit in a volume: %s\n",
-                        members[first].name);
+                if (report) fprintf(stderr, "error: member and index do not fit in a volume: %s\n",
+                                    members[first].name);
                 goto done;
             }
 accept_fragment:
@@ -2605,13 +2659,15 @@ accept_fragment:
                 continue;
 close_volume:
             if (volume == 254 && next < n) {
-                fprintf(stderr, "error: volume set exceeds 255 volumes\n");
+                if (report) fprintf(stderr, "error: volume set exceeds 255 volumes\n");
                 goto done;
             }
             written = volume + 1;
             if (write_indexed_volume(path, method, volume, next < n, count,
-                                     &data, &idx, pw))
+                                     &data, &idx, pw, report, overwrite)) {
+                if (!report) rc = -9;
                 goto done;
+            }
             if (next == n)
                 break;
             volume++;
@@ -2621,7 +2677,7 @@ close_volume:
             if (encoder && (accepted ?
                 ain_enc_rebase_prefix(encoder, trial_input.p, accepted) :
                 ain_enc_reset_prefix(encoder))) {
-                fprintf(stderr, "error: cannot advance volume encoder\n");
+                if (report) fprintf(stderr, "error: cannot advance volume encoder\n");
                 goto done;
             }
             memmove(trial_input.p, trial_input.p + accepted, buffered);
@@ -2636,19 +2692,20 @@ close_volume:
          ain_stricmp(archpath + strlen(archpath) - 4, ".AIN"))) {
         snprintf(path, sizeof path, "%s.AIN", base);
         if ((remove(path) && errno != ENOENT) || rename(archpath, path)) {
-            fprintf(stderr, "error: cannot name first volume %s: %s\n",
-                    path, strerror(errno));
+            if (report) fprintf(stderr, "error: cannot name first volume %s: %s\n",
+                                path, strerror(errno));
             rc = -1;
         }
     }
     goto done;
 memory_error:
-    fprintf(stderr, "error: cannot allocate volume encoding buffers\n");
+    if (report) fprintf(stderr, "error: cannot allocate volume encoding buffers\n");
+    if (!report) rc = -2;
 done:
     ain_enc_free(encoder);
     if (input.file)
         fclose(input.file);
-    if (rc) {
+    if (rc && report) {
         unsigned k;
         for (k = 0; k < written; k++) {
             if (!k)
@@ -2807,7 +2864,7 @@ int ain_create_mt(const char *archpath, int method, const char **names, int nfil
         ain_status(2, "Creating archive %s\n", archpath);
         ain_progress_begin(&progress, "Adding", total);
         rc = write_indexed_volumes(archpath, method, NULL, names, osz, nfiles,
-                                   frag, speed, pw, threads, &progress);
+                                   frag, speed, pw, threads, &progress, 1, 1);
         if (!rc)
             rc = ain_size_summary(archpath, total, started, &progress);
         free(attr); free(ts); free(osz);

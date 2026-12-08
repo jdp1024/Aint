@@ -82,6 +82,21 @@ int ain_decode_stream_sized(const uint8_t *in, size_t inlen, AinBuf *out,
  * Bit offsets in the report are relative to the start of this stream. */
 int ain_analyze_stream(const uint8_t *in, size_t inlen, AinBuf *out, FILE *report);
 
+/* Incremental strict decoder for the library; status values are private. */
+typedef struct AinDecS AinDecS;
+enum {
+    AIN_DEC_INPUT = 1, AIN_DEC_OUTPUT = 2, AIN_DEC_DONE = 3,
+    AIN_DEC_INVALID = -1, AIN_DEC_LIMIT = -2
+};
+AinDecS *ain_dec_open(size_t output_limit, int discard);
+int ain_dec_run(AinDecS *d, const uint8_t *src, size_t *src_size,
+                uint8_t *dst, size_t *dst_size);
+/* Finish at a token boundary after exactly the decoder's output limit. */
+int ain_dec_run_sized(AinDecS *d, const uint8_t *src, size_t *src_size,
+                      uint8_t *dst, size_t *dst_size);
+size_t ain_dec_size(const AinDecS *d);
+void ain_dec_free(AinDecS *d);
+
 /* Encode bytes into an AIN codec stream (appends to *out).
  * Inputs above INT_MAX bytes return -1; use streaming for larger inputs. */
 int ain_encode_stream(const uint8_t *in, size_t inlen, AinBuf *out, int speed);
@@ -172,7 +187,7 @@ int ain_size_summary(const char *path, uint64_t uncompressed, double started,
 typedef struct {
     uint8_t attr;
     uint32_t ts;            /* packed DOS date/time     */
-    uint32_t orig, comp, off;
+    uint32_t orig, comp, off, fragment_offset;
     uint32_t f22;           /* span flags               */
     uint16_t chk;           /* checksum of stored bytes */
     const char *name;       /* points into index buffer */
@@ -210,6 +225,9 @@ typedef struct {
 
 int  ain_open(AinArchive *a, const char *path);
 void ain_close(AinArchive *a);
+/* Takes ownership of image on success only. */
+int  ain_open_image(AinArchive *a, uint8_t *image, size_t size);
+uint16_t ain_checksum(const uint8_t *data, size_t size);
 
 /* verify a password against header[4..5]; on match decrypts the data region
  * of a->img in place (one keystream pass, index is never encrypted).
@@ -219,6 +237,7 @@ int  ain_set_password(AinArchive *a, const char *pw);
 
 int  ain_header_check(AinArchive *a);
 int  ain_load_index(AinArchive *a);
+int  ain_load_index_image(AinArchive *a);
 int  ain_list(AinArchive *a, FILE *out, int verbose,
               const char **pats, int npats);
 int  ain_analyze(AinArchive *a, FILE *out, const char **pats, int npats);
@@ -243,6 +262,10 @@ int  ain_write(const char *archpath, int method, const AinEnt *ents, int n,
 int  ain_write_mt(const char *archpath, int method, const AinEnt *ents, int n,
                   unsigned long long frag, int speed, const char *pw,
                   unsigned threads);
+/* Library writer; does not print diagnostics. */
+int  ain_write_mt_library(const char *archpath, int method, const AinEnt *ents,
+                          int n, unsigned long long frag, int speed,
+                          const char *pw, unsigned threads, int overwrite);
 /* convenience: read the named files from disk, then ain_write */
 int  ain_create(const char *archpath, int method, const char **names, int nfiles,
                 unsigned long long frag, int speed, const char *pw);

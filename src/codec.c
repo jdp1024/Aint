@@ -830,6 +830,116 @@ int ain_analyze_stream(const uint8_t *in, size_t inlen, AinBuf *out, FILE *repor
     return rc || ferror(report) ? -1 : 0;
 }
 
+/* Strict incremental decoder. Unlike BitReader's legacy archive path, this
+ * decoder never treats absent input as zero bits. */
+enum {
+    SD_INIT, SD_CLC_TAIL, SD_CLC_LENGTH, SD_CLC_EXT, SD_TREE_TAIL,
+    SD_TREE_SYMBOL, SD_TREE_RUN, SD_TOKEN, SD_EXTRA, SD_MARKER,
+    SD_LENGTH, SD_LITERAL, SD_MATCH, SD_DONE, SD_BAD, SD_LIMIT
+};
+
+struct AinDecS {
+    Tree trees[2], clc;
+    int lens[2][AIN_SYMS_A], clc_lens[19];
+    uint64_t bits;
+    unsigned nbits;
+    unsigned tree, index, limit, value, run_bits, distance, remaining;
+    int state, discard;
+    uint8_t window[AIN_WINDOW];
+    size_t pos, produced, output_limit;
+};
+
+AinDecS *ain_dec_open(size_t output_limit, int discard)
+{
+    AinDecS *d = (AinDecS *)calloc(1, sizeof *d);
+    if (d) {
+        d->output_limit = output_limit;
+        d->discard = discard;
+        d->state = SD_INIT;
+    }
+    return d;
+}
+
+void ain_dec_free(AinDecS *d) { free(d); }
+size_t ain_dec_size(const AinDecS *d) { return d->produced; }
+
+static int sd_read(AinDecS *d, const uint8_t *src, size_t size, size_t *used,
+                   unsigned count, unsigned *value)
+{
+    while (d->nbits < count) {
+        if (*used == size)
+            return 0;
+        d->bits |= (uint64_t)src[(*used)++] << d->nbits;
+        d->nbits += 8;
+    }
+    *value = (unsigned)(d->bits & ((1u << count) - 1));
+    d->bits >>= count;
+    d->nbits -= count;
+    return 1;
+}
+
+static int sd_symbol(AinDecS *d, const Tree *tree, const uint8_t *src,
+                     size_t size, size_t *used, unsigned *value)
+{
+    static const uint8_t zero = 0;
+    for (;;) {
+        BitReader br;
+        size_t consumed;
+        int sym;
+        br.d = &zero;
+        br.n = br.pos = 0;
+        br.buf = d->bits;
+        br.cnt = (int)d->nbits;
+        br.filled_bits = d->nbits;
+        sym = tree_decode(tree, &br);
+        consumed = br_bitpos(&br);
+        if (sym < 0)
+            return -1;
+        if (consumed <= d->nbits) {
+            d->bits >>= consumed;
+            d->nbits -= (unsigned)consumed;
+            *value = (unsigned)sym;
+            return 1;
+        }
+        if (*used == size)
+            return 0;
+        d->bits |= (uint64_t)src[(*used)++] << d->nbits;
+        d->nbits += 8;
+    }
+}
+
+static void sd_next_tree(AinDecS *d)
+{
+    memset(d->clc_lens, 0, sizeof d->clc_lens);
+    d->index = 0;
+    d->state = SD_CLC_TAIL;
+}
+
+static int sd_build_tree(Tree *tree, const int *lens, int count)
+{
+    unsigned sum = 0;
+    int i;
+    for (i = 0; i < count; i++) {
+        int length = lens[i];
+        if (length < 0 || length > 15)
+            return -1;
+        if (length) {
+            sum += 1u << (15 - length);
+            if (sum > (1u << 15))
+                return -1;
+        }
+    }
+    if (sum != (1u << 15))
+        return -1;
+    return tree_build(tree, lens, count);
+}
+
+#define AIN_DEC_FUNCTION ain_dec_run
+#define AIN_DEC_SIZED 0
+#include "codec_decode.inc"
+#undef AIN_DEC_SIZED
+#undef AIN_DEC_FUNCTION
+
 /* ================= bit writer (mirror of reader, LSB-first) ================ */
 
 typedef struct { uint64_t buf; AinBuf *out; int cnt; int err; } BitWriter;
@@ -1491,7 +1601,7 @@ static AIN_FORCEINLINE uint32_t fast_hash_at(const uint8_t *p)
 
 static AIN_FORCEINLINE int fast_dist_class(uint32_t d)
 {
-#if defined(__AVX2__)
+#if defined(__LZCNT__) || (defined(_MSC_VER) && defined(__AVX2__))
     return 32 - (int)_lzcnt_u32(d - 1);
 #else
     return dist_class((int)d);
@@ -1511,7 +1621,8 @@ static AIN_FORCEINLINE int fast_clz64(uint64_t v)
     }
     _BitScanReverse(&idx, (uint32_t)v);
     return 63 - (int)idx;
-#elif defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
+#elif (defined(__LZCNT__) || (defined(_MSC_VER) && defined(__AVX2__))) && \
+      (defined(__x86_64__) || defined(_M_X64))
     return (int)_lzcnt_u64(v);
 #elif defined(_MSC_VER)
     unsigned long idx;
@@ -1732,8 +1843,8 @@ static int lz_parse_ex(const uint8_t *__restrict in, size_t n, size_t emit_from,
 
         /* speculation for position i+1: its hash (carried: the scan /
          * insert / literal path at i+1 reuses it, it is never wasted when
-         * i emits a literal) and a prefetch of the first candidate byte,
-         * issued so the miss overlaps the scan at i. Only useful while
+         * i emits a literal) and prefetches of the first candidate byte
+         * and chain link, so both misses overlap the scan at i. Only useful while
          * literals chain: when i emits a match, position i+1 is consumed
          * by the skip and the speculation is thrown away, so it is gated
          * on the previous position being a literal (prev_lit). */
@@ -1744,10 +1855,13 @@ static int lz_parse_ex(const uint8_t *__restrict in, size_t n, size_t emit_from,
                 if (cn >= 0) {
 #if defined(AIN_NEON) && !defined(_MSC_VER)
                     __builtin_prefetch(in + cn, 0, 3);
+                    __builtin_prefetch(prev + (cn & (AIN_WINDOW - 1)), 0, 3);
 #elif defined(AIN_NEON)
                     __prefetch(in + cn);
+                    __prefetch(prev + (cn & (AIN_WINDOW - 1)));
 #else
                     _mm_prefetch((const char *)(in + cn), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(prev + (cn & (AIN_WINDOW - 1))), _MM_HINT_T0);
 #endif
                 }
             }
@@ -2981,3 +3095,10 @@ int ain_enc_prefix_blocks(AinEncS *e, const uint8_t *input, size_t size,
     }
     return writer.err ? -1 : 0;
 }
+
+/* The sized volume decoder shares the state machine without slowing raw streams. */
+#define AIN_DEC_FUNCTION ain_dec_run_sized
+#define AIN_DEC_SIZED 1
+#include "codec_decode.inc"
+#undef AIN_DEC_SIZED
+#undef AIN_DEC_FUNCTION
